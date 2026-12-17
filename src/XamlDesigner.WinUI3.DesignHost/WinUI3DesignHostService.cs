@@ -1,11 +1,14 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.Windows.ApplicationModel.DynamicDependency;
 using Windows.Foundation;
 using XamlDesigner.Contracts.Extensibility;
 using XamlDesigner.Contracts.Rendering;
@@ -16,8 +19,10 @@ namespace XamlDesigner.WinUI3.DesignHost;
 
 /// <summary>
 /// Out-of-process WinUI 3 design-host JSON-RPC service implementing <see cref="IDesignHostRpc"/>.
-/// All XAML parsing, App.xaml resource loading, and rendering failures are caught and returned as
-/// structured <see cref="DesignDiagnostic"/> entries so the host process remains alive for subsequent renders.
+/// Expects upstream <c>DesignXamlRewriter</c> to rewrite <c>&lt;Window&gt;</c> roots into a
+/// <c>UIElement</c> container (such as <c>&lt;Grid&gt;</c>). All XAML parsing, <c>App.xaml</c>
+/// resource loading, and WinUI runtime/rendering failures are caught and returned as structured
+/// <see cref="DesignDiagnostic"/> entries so the host process remains alive for subsequent renders.
 /// </summary>
 public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
 {
@@ -32,12 +37,15 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
     private readonly string _defaultMmfName;
     private readonly Action? _onShutdownRequested;
     private readonly SemaphoreSlim _renderGate = new(1, 1);
+    private readonly WinUI3StaDispatcher _dispatcher = new();
 
     private string _projectDirectory;
     private string? _appXamlPath;
     private string? _priPath;
     private string? _depsJsonPath;
     private string? _appResourcesXaml;
+    private ResourceDictionary? _appliedAppDictionary;
+    private bool _appResourcesAppliedToCurrentApp;
     private List<DesignDiagnostic> _initDiagnostics = new();
 
     private SharedFrameBuffer? _frameBuffer;
@@ -107,6 +115,7 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
 
             _initDiagnostics = new List<DesignDiagnostic>();
             _appResourcesXaml = TryExtractAppResourcesXaml(_appXamlPath, _initDiagnostics);
+            _appResourcesAppliedToCurrentApp = false;
 
             var runtimeVersion = typeof(FrameworkElement).Assembly.GetName().Version?.ToString() ?? "1.6.0.0";
             return new HostCapabilities(
@@ -157,6 +166,13 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
             ThrowIfDisposed();
 
             var diagnostics = new List<DesignDiagnostic>(_initDiagnostics);
+
+            if (TryDetectUnsupportedWindowRoot(request.HostXaml, out var windowDiagnostic))
+            {
+                diagnostics.Add(windowDiagnostic!);
+                return RenderResult.Failure(diagnostics);
+            }
+
             var frameBufferName = string.IsNullOrWhiteSpace(request.FrameBufferName)
                 ? _defaultMmfName
                 : request.FrameBufferName;
@@ -164,72 +180,9 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
             var pixelWidth = Math.Max(1, (int)Math.Round(request.ViewportWidth * dpiScale));
             var pixelHeight = Math.Max(1, (int)Math.Round(request.ViewportHeight * dpiScale));
 
-            UIElement rootElement;
-            try
-            {
-                var parsed = XamlReader.Load(request.HostXaml);
-                if (parsed is not UIElement uiElement)
-                {
-                    diagnostics.Add(new DesignDiagnostic(
-                        DiagnosticSeverity.Error,
-                        $"XAML root must derive from Microsoft.UI.Xaml.UIElement, but was '{parsed?.GetType().FullName ?? "null"}'.",
-                        1,
-                        1));
-                    return RenderResult.Failure(diagnostics);
-                }
-
-                rootElement = uiElement;
-            }
-            catch (Exception ex)
-            {
-                diagnostics.Add(ExtractDiagnosticFromException(ex));
-                return RenderResult.Failure(diagnostics);
-            }
-
-            try
-            {
-                var hostContainer = new Grid
-                {
-                    Width = request.ViewportWidth,
-                    Height = request.ViewportHeight
-                };
-
-                ApplyAppResourcesIfAvailable(hostContainer, diagnostics);
-                ApplyTheme(hostContainer, request.Theme);
-
-                hostContainer.Children.Add(rootElement);
-                hostContainer.Measure(new Size(request.ViewportWidth, request.ViewportHeight));
-                hostContainer.Arrange(new Rect(0, 0, request.ViewportWidth, request.ViewportHeight));
-                hostContainer.UpdateLayout();
-
-                var rootNode = WinUI3VisualTreeExtractor.Extract(rootElement);
-
-                var renderTarget = new RenderTargetBitmap();
-                await renderTarget.RenderAsync(hostContainer, pixelWidth, pixelHeight);
-                var pixelBuffer = await renderTarget.GetPixelsAsync();
-
-                var renderedWidth = renderTarget.PixelWidth > 0 ? renderTarget.PixelWidth : pixelWidth;
-                var renderedHeight = renderTarget.PixelHeight > 0 ? renderTarget.PixelHeight : pixelHeight;
-                var bgraBytes = pixelBuffer.ToArray();
-
-                var writer = EnsureFrameBufferWriter(frameBufferName, checked(renderedWidth * renderedHeight * 4));
-                var sequence = Interlocked.Increment(ref _frameSequence);
-                writer.WriteFrame(sequence, renderedWidth, renderedHeight, dpiScale, bgraBytes);
-
-                return new RenderResult(
-                    success: true,
-                    frameSequence: sequence,
-                    pixelWidth: renderedWidth,
-                    pixelHeight: renderedHeight,
-                    dpiScale: dpiScale,
-                    rootNode: rootNode,
-                    diagnostics: diagnostics);
-            }
-            catch (Exception ex)
-            {
-                diagnostics.Add(ExtractDiagnosticFromException(ex));
-                return RenderResult.Failure(diagnostics);
-            }
+            return await _dispatcher.InvokeAsync(
+                () => RenderOnUiThreadAsync(request, frameBufferName, pixelWidth, pixelHeight, dpiScale, diagnostics),
+                ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -237,7 +190,11 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
         }
         catch (Exception ex)
         {
-            return RenderResult.Failure(new[] { ExtractDiagnosticFromException(ex) });
+            var diagnostics = new List<DesignDiagnostic>(_initDiagnostics)
+            {
+                ExtractDiagnosticFromException(ex)
+            };
+            return RenderResult.Failure(diagnostics);
         }
         finally
         {
@@ -287,7 +244,7 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
 
         var line = 0;
         var column = 0;
-        if (effective is System.Xml.XmlException xmlEx)
+        if (effective is XmlException xmlEx)
         {
             line = xmlEx.LineNumber;
             column = xmlEx.LinePosition;
@@ -310,22 +267,7 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
         return new DesignDiagnostic(DiagnosticSeverity.Error, message, line, column);
     }
 
-    private static Exception UnwrapException(Exception ex)
-    {
-        while (ex is AggregateException agg && agg.InnerExceptions.Count == 1)
-        {
-            ex = agg.InnerExceptions[0];
-        }
-
-        if (ex is System.Reflection.TargetInvocationException tie && tie.InnerException is not null)
-        {
-            return tie.InnerException;
-        }
-
-        return ex;
-    }
-
-    private static string? TryExtractAppResourcesXaml(string? appXamlPath, List<DesignDiagnostic> diagnostics)
+    internal static string? TryExtractAppResourcesXaml(string? appXamlPath, List<DesignDiagnostic> diagnostics)
     {
         if (string.IsNullOrWhiteSpace(appXamlPath))
         {
@@ -345,11 +287,12 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
         try
         {
             var document = XDocument.Load(appXamlPath, LoadOptions.SetLineInfo);
-            var appResourcesElement = document.Root?
+            var appRoot = document.Root;
+            var appResourcesElement = appRoot?
                 .Elements()
                 .FirstOrDefault(e => string.Equals(e.Name.LocalName, "Application.Resources", StringComparison.Ordinal));
 
-            if (appResourcesElement is null)
+            if (appRoot is null || appResourcesElement is null)
             {
                 return null;
             }
@@ -358,19 +301,23 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
                 .Elements()
                 .FirstOrDefault(e => string.Equals(e.Name.LocalName, "ResourceDictionary", StringComparison.Ordinal));
 
+            XElement extracted;
             if (resourceDictionaryElement is not null)
             {
-                return resourceDictionaryElement.ToString(SaveOptions.DisableFormatting);
+                extracted = new XElement(resourceDictionaryElement);
             }
-
-            if (appResourcesElement.HasElements)
+            else if (appResourcesElement.HasElements)
             {
                 XNamespace presentationNs = WinUI3XmlNamespace;
-                var wrapped = new XElement(presentationNs + "ResourceDictionary", appResourcesElement.Elements());
-                return wrapped.ToString(SaveOptions.DisableFormatting);
+                extracted = new XElement(presentationNs + "ResourceDictionary", appResourcesElement.Elements());
+            }
+            else
+            {
+                return null;
             }
 
-            return null;
+            CopyMissingNamespaceDeclarations(appRoot, extracted);
+            return extracted.ToString(SaveOptions.DisableFormatting);
         }
         catch (Exception ex)
         {
@@ -384,19 +331,226 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
         }
     }
 
-    private void ApplyAppResourcesIfAvailable(FrameworkElement hostContainer, List<DesignDiagnostic> diagnostics)
+    internal static string PrepareHostXamlWithAppResources(string hostXaml, string? appResourcesXaml)
     {
-        if (string.IsNullOrWhiteSpace(_appResourcesXaml))
+        if (string.IsNullOrWhiteSpace(hostXaml) || string.IsNullOrWhiteSpace(appResourcesXaml))
         {
-            return;
+            return hostXaml;
         }
 
         try
         {
+            var hostDoc = XDocument.Parse(hostXaml, LoadOptions.PreserveWhitespace);
+            var hostRoot = hostDoc.Root;
+            if (hostRoot is null)
+            {
+                return hostXaml;
+            }
+
+            var appDictionary = XElement.Parse(appResourcesXaml);
+            var rootNs = hostRoot.Name.Namespace;
+            var resourcesPropertyName = hostRoot.Name.LocalName + ".Resources";
+
+            var existingResourcesProp = hostRoot
+                .Elements()
+                .FirstOrDefault(e => string.Equals(e.Name.LocalName, resourcesPropertyName, StringComparison.Ordinal));
+
+            if (existingResourcesProp is null)
+            {
+                var resourcesProp = new XElement(rootNs + resourcesPropertyName, appDictionary);
+                hostRoot.AddFirst(resourcesProp);
+                return hostDoc.ToString(SaveOptions.DisableFormatting);
+            }
+
+            var existingDict = existingResourcesProp
+                .Elements()
+                .FirstOrDefault(e => string.Equals(e.Name.LocalName, "ResourceDictionary", StringComparison.Ordinal));
+
+            if (existingDict is not null)
+            {
+                var dictNs = existingDict.Name.Namespace;
+                var mergedProp = existingDict
+                    .Elements()
+                    .FirstOrDefault(e => string.Equals(e.Name.LocalName, "ResourceDictionary.MergedDictionaries", StringComparison.Ordinal));
+
+                if (mergedProp is null)
+                {
+                    mergedProp = new XElement(dictNs + "ResourceDictionary.MergedDictionaries", appDictionary);
+                    existingDict.AddFirst(mergedProp);
+                }
+                else
+                {
+                    mergedProp.AddFirst(appDictionary);
+                }
+            }
+            else
+            {
+                XNamespace presentationNs = string.IsNullOrEmpty(rootNs.NamespaceName)
+                    ? WinUI3XmlNamespace
+                    : rootNs.NamespaceName;
+                var existingEntries = existingResourcesProp.Elements().ToList();
+                existingResourcesProp.RemoveNodes();
+
+                var wrapperDict = new XElement(
+                    presentationNs + "ResourceDictionary",
+                    new XElement(presentationNs + "ResourceDictionary.MergedDictionaries", appDictionary),
+                    existingEntries);
+
+                existingResourcesProp.Add(wrapperDict);
+            }
+
+            return hostDoc.ToString(SaveOptions.DisableFormatting);
+        }
+        catch (Exception)
+        {
+            // Leave hostXaml unmodified so XamlReader.Load reports the original XAML syntax error.
+            return hostXaml;
+        }
+    }
+
+    internal static bool TryDetectUnsupportedWindowRoot(string hostXaml, out DesignDiagnostic? diagnostic)
+    {
+        diagnostic = null;
+        try
+        {
+            var doc = XDocument.Parse(hostXaml, LoadOptions.SetLineInfo);
+            if (doc.Root is { } root && string.Equals(root.Name.LocalName, "Window", StringComparison.Ordinal))
+            {
+                var lineInfo = (IXmlLineInfo)root;
+                var line = lineInfo.HasLineInfo() ? lineInfo.LineNumber : 1;
+                var col = lineInfo.HasLineInfo() ? lineInfo.LinePosition : 1;
+                diagnostic = new DesignDiagnostic(
+                    DiagnosticSeverity.Error,
+                    "Raw <Window> XAML roots cannot be loaded directly by WinUI3.DesignHost; rewrite <Window> to a UIElement container (e.g., via DesignXamlRewriter) before rendering.",
+                    line,
+                    col);
+                return true;
+            }
+        }
+        catch (Exception)
+        {
+            // Non-XML or malformed XAML will be diagnosed by XamlReader.Load.
+        }
+
+        return false;
+    }
+
+    private async Task<RenderResult> RenderOnUiThreadAsync(
+        RenderXamlRequest request,
+        string frameBufferName,
+        int pixelWidth,
+        int pixelHeight,
+        double dpiScale,
+        List<DesignDiagnostic> diagnostics)
+    {
+        // Apply App.xaml resources BEFORE XamlReader.Load so {StaticResource} lookups succeed.
+        var appliedToCurrentApp = TryApplyAppResourcesToApplication(diagnostics);
+        var xamlToLoad = appliedToCurrentApp
+            ? request.HostXaml
+            : PrepareHostXamlWithAppResources(request.HostXaml, _appResourcesXaml);
+
+        UIElement rootElement;
+        try
+        {
+            var parsed = XamlReader.Load(xamlToLoad);
+            if (parsed is not UIElement uiElement)
+            {
+                diagnostics.Add(new DesignDiagnostic(
+                    DiagnosticSeverity.Error,
+                    $"XAML root must derive from Microsoft.UI.Xaml.UIElement, but was '{parsed?.GetType().FullName ?? "null"}'.",
+                    1,
+                    1));
+                return RenderResult.Failure(diagnostics);
+            }
+
+            rootElement = uiElement;
+        }
+        catch (Exception ex)
+        {
+            diagnostics.Add(ExtractDiagnosticFromException(ex));
+            return RenderResult.Failure(diagnostics);
+        }
+
+        try
+        {
+            var hostContainer = new Grid
+            {
+                Width = request.ViewportWidth,
+                Height = request.ViewportHeight
+            };
+
+            ApplyTheme(hostContainer, request.Theme);
+
+            hostContainer.Children.Add(rootElement);
+            hostContainer.Measure(new Size(request.ViewportWidth, request.ViewportHeight));
+            hostContainer.Arrange(new Rect(0, 0, request.ViewportWidth, request.ViewportHeight));
+            hostContainer.UpdateLayout();
+
+            var rootNode = WinUI3VisualTreeExtractor.Extract(rootElement);
+
+            var renderTarget = new RenderTargetBitmap();
+            await renderTarget.RenderAsync(hostContainer, pixelWidth, pixelHeight);
+            var pixelBuffer = await renderTarget.GetPixelsAsync();
+
+            var renderedWidth = renderTarget.PixelWidth > 0 ? renderTarget.PixelWidth : pixelWidth;
+            var renderedHeight = renderTarget.PixelHeight > 0 ? renderTarget.PixelHeight : pixelHeight;
+            var bgraBytes = pixelBuffer.ToArray();
+
+            var writer = EnsureFrameBufferWriter(frameBufferName, checked(renderedWidth * renderedHeight * 4));
+            var sequence = Interlocked.Increment(ref _frameSequence);
+            writer.WriteFrame(sequence, renderedWidth, renderedHeight, dpiScale, bgraBytes);
+
+            return new RenderResult(
+                success: true,
+                frameSequence: sequence,
+                pixelWidth: renderedWidth,
+                pixelHeight: renderedHeight,
+                dpiScale: dpiScale,
+                rootNode: rootNode,
+                diagnostics: diagnostics);
+        }
+        catch (Exception ex)
+        {
+            diagnostics.Add(ExtractDiagnosticFromException(ex));
+            return RenderResult.Failure(diagnostics);
+        }
+    }
+
+    private bool TryApplyAppResourcesToApplication(List<DesignDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(_appResourcesXaml))
+        {
+            return true;
+        }
+
+        try
+        {
+            var currentApp = Application.Current;
+            if (currentApp?.Resources is null)
+            {
+                return false;
+            }
+
+            if (_appResourcesAppliedToCurrentApp)
+            {
+                return true;
+            }
+
+            if (_appliedAppDictionary is not null)
+            {
+                currentApp.Resources.MergedDictionaries.Remove(_appliedAppDictionary);
+                _appliedAppDictionary = null;
+            }
+
             if (XamlReader.Load(_appResourcesXaml) is ResourceDictionary appDictionary)
             {
-                hostContainer.Resources.MergedDictionaries.Add(appDictionary);
+                currentApp.Resources.MergedDictionaries.Add(appDictionary);
+                _appliedAppDictionary = appDictionary;
+                _appResourcesAppliedToCurrentApp = true;
+                return true;
             }
+
+            return false;
         }
         catch (Exception ex)
         {
@@ -406,7 +560,39 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
                 $"Failed to apply App.xaml resources: {diagnostic.Message}",
                 diagnostic.Line,
                 diagnostic.Column));
+            return false;
         }
+    }
+
+    private static void CopyMissingNamespaceDeclarations(XElement source, XElement target)
+    {
+        foreach (var attr in source.Attributes())
+        {
+            if (!attr.IsNamespaceDeclaration)
+            {
+                continue;
+            }
+
+            if (target.Attribute(attr.Name) is null)
+            {
+                target.SetAttributeValue(attr.Name, attr.Value);
+            }
+        }
+    }
+
+    private static Exception UnwrapException(Exception ex)
+    {
+        while (ex is AggregateException agg && agg.InnerExceptions.Count == 1)
+        {
+            ex = agg.InnerExceptions[0];
+        }
+
+        if (ex is System.Reflection.TargetInvocationException tie && tie.InnerException is not null)
+        {
+            return tie.InnerException;
+        }
+
+        return ex;
     }
 
     private static void ApplyTheme(FrameworkElement element, string? theme)
@@ -458,8 +644,158 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
         }
 
         _disposed = true;
+        _dispatcher.Dispose();
         _frameBuffer?.Dispose();
         _frameBuffer = null;
         _renderGate.Dispose();
+    }
+
+    /// <summary>
+    /// Dedicated STA UI-thread dispatcher backed by WinUI 3 <see cref="DispatcherQueueController"/>.
+    /// Fails gracefully in headless environments where the Windows App SDK runtime is not bootstrapped.
+    /// </summary>
+    private sealed class WinUI3StaDispatcher : IDisposable
+    {
+        private readonly object _initLock = new();
+        private bool _initialized;
+        private bool _bootstrapped;
+        private bool _disposed;
+        private DispatcherQueueController? _controller;
+        private DispatcherQueue? _queue;
+        private Exception? _bootstrapError;
+
+        public async Task<T> InvokeAsync<T>(Func<Task<T>> action, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            EnsureInitialized();
+
+            if (_bootstrapError is not null || _queue is null)
+            {
+                throw new InvalidOperationException(
+                    $"WinUI 3 STA DispatcherQueue is unavailable: {_bootstrapError?.Message ?? "runtime not bootstrapped."}",
+                    _bootstrapError);
+            }
+
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancelReg = ct.Register(() => tcs.TrySetCanceled(ct));
+
+            var enqueued = _queue.TryEnqueue(async () =>
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    tcs.TrySetCanceled(ct);
+                    return;
+                }
+
+                try
+                {
+                    var result = await action();
+                    tcs.TrySetResult(result);
+                }
+                catch (OperationCanceledException oce)
+                {
+                    tcs.TrySetCanceled(oce.CancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+
+            if (!enqueued)
+            {
+                throw new InvalidOperationException("Failed to enqueue render work onto the WinUI 3 DispatcherQueue.");
+            }
+
+            return await tcs.Task.ConfigureAwait(false);
+        }
+
+        private void EnsureInitialized()
+        {
+            if (_initialized)
+            {
+                return;
+            }
+
+            lock (_initLock)
+            {
+                if (_initialized)
+                {
+                    return;
+                }
+
+                if (_disposed)
+                {
+                    throw new ObjectDisposedException(nameof(WinUI3StaDispatcher));
+                }
+
+                try
+                {
+                    if (!Bootstrap.TryInitialize(0x00010006, string.Empty, new PackageVersion(), Bootstrap.InitializeOptions.None, out var hr))
+                    {
+                        _bootstrapError = new COMException(
+                            $"Windows App SDK 1.6 runtime is not available (HRESULT: 0x{hr:X8}).",
+                            hr);
+                        return;
+                    }
+
+                    _bootstrapped = true;
+                    _controller = DispatcherQueueController.CreateOnDedicatedThread();
+                    _queue = _controller.DispatcherQueue;
+                }
+                catch (Exception ex)
+                {
+                    _bootstrapError = ex;
+                }
+                finally
+                {
+                    _initialized = true;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            DispatcherQueueController? controller;
+            bool shouldShutdownBootstrap;
+            lock (_initLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                controller = _controller;
+                _controller = null;
+                _queue = null;
+                shouldShutdownBootstrap = _bootstrapped;
+                _bootstrapped = false;
+            }
+
+            if (controller is not null)
+            {
+                try
+                {
+                    controller.ShutdownQueueAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
+                }
+                catch (Exception)
+                {
+                    // Ignore shutdown failures during host teardown.
+                }
+            }
+
+            if (shouldShutdownBootstrap)
+            {
+                try
+                {
+                    Bootstrap.Shutdown();
+                }
+                catch (Exception)
+                {
+                    // Ignore bootstrap shutdown failures during host teardown.
+                }
+            }
+        }
     }
 }
