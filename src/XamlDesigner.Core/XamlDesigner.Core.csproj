@@ -11,5 +11,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\XamlDesigner.Contracts\XamlDesigner.Contracts.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Protocol\XamlDesigner.Protocol.csproj" />
   </ItemGroup>
 </Project>

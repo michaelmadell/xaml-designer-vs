@@ -18,4 +18,14 @@
     <ProjectReference Include="..\..\src\XamlDesigner.Core\XamlDesigner.Core.csproj" />
     <ProjectReference Include="..\..\src\XamlDesigner.Contracts\XamlDesigner.Contracts.csproj" />
   </ItemGroup>
+
+  <!-- Netstandard2.0 dependencies define IAsyncDisposable in Microsoft.Bcl.AsyncInterfaces; expose its netstandard2.1 type-forwarding facade at compile time on net8.0. -->
+  <Target Name="ExposeBclAsyncInterfacesFacade" AfterTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <Reference Include="@(RuntimeCopyLocalItems)"
+                 Condition="'%(RuntimeCopyLocalItems.NuGetPackageId)' == 'Microsoft.Bcl.AsyncInterfaces'">
+        <Private>false</Private>
+      </Reference>
+    </ItemGroup>
+  </Target>
 </Project>
