@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>XamlDesigner.Protocol</RootNamespace>
+    <AssemblyName>XamlDesigner.Protocol</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="StreamJsonRpc" Version="2.21.69" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\XamlDesigner.Contracts\XamlDesigner.Contracts.csproj" />
+  </ItemGroup>
+</Project>
