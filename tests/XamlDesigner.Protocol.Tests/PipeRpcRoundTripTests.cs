@@ -82,6 +82,74 @@ public sealed class PipeRpcRoundTripTests
         await serverTask;
     }
 
+    [Fact]
+    public async Task PipeServer_DisposeBeforeRunAsync_ThrowsObjectDisposedException()
+    {
+        var pipeName = $"xd_pipe_{Guid.NewGuid():N}";
+        var server = new DesignHostPipeServer(pipeName, new FakeDesignHostRpc());
+        server.Dispose();
+
+        var ex = await Assert.ThrowsAsync<ObjectDisposedException>(() => server.RunAsync(CancellationToken.None));
+        Assert.Equal(nameof(DesignHostPipeServer), ex.ObjectName);
+    }
+
+    [Fact]
+    public async Task PipeServer_DisposeWhileAwaitingConnection_CompletesCleanly()
+    {
+        var pipeName = $"xd_pipe_{Guid.NewGuid():N}";
+        var server = new DesignHostPipeServer(pipeName, new FakeDesignHostRpc());
+        var serverTask = server.RunAsync(CancellationToken.None);
+
+        server.Dispose();
+        await serverTask;
+    }
+
+    [Fact]
+    public async Task PipeServer_RunAsyncCalledTwice_ThrowsInvalidOperationException()
+    {
+        var pipeName = $"xd_pipe_{Guid.NewGuid():N}";
+        using var server = new DesignHostPipeServer(pipeName, new FakeDesignHostRpc());
+        var serverTask = server.RunAsync(CancellationToken.None);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => server.RunAsync(CancellationToken.None));
+
+        server.Dispose();
+        await serverTask;
+    }
+
+    [Fact]
+    public async Task PipeServer_ConcurrentRunAsyncAndDispose_NeverLeaksCancellationSourceDisposalRace()
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            var pipeName = $"xd_pipe_race_{Guid.NewGuid():N}";
+            var server = new DesignHostPipeServer(pipeName, new FakeDesignHostRpc());
+            using var gate = new ManualResetEventSlim(false);
+
+            var runTask = Task.Run(async () =>
+            {
+                gate.Wait();
+                try
+                {
+                    await server.RunAsync(CancellationToken.None);
+                }
+                catch (ObjectDisposedException ex) when (ex.ObjectName == nameof(DesignHostPipeServer))
+                {
+                    // Expected only when Dispose() executes before RunAsync() acquires _syncLock.
+                }
+            });
+
+            var disposeTask = Task.Run(() =>
+            {
+                gate.Wait();
+                server.Dispose();
+            });
+
+            gate.Set();
+            await Task.WhenAll(runTask, disposeTask);
+        }
+    }
+
     private sealed class FakeDesignHostRpc : IDesignHostRpc
     {
         public bool ShutdownCalled { get; private set; }
