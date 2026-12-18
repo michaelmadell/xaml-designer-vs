@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>XamlDesigner.VsExtension</RootNamespace>
+    <AssemblyName>XamlDesigner.VsExtension</AssemblyName>
+    <CreateVsixContainer Condition="'$(MSBuildRuntimeType)' != 'Full'">false</CreateVsixContainer>
+    <GeneratePkgDefFile Condition="'$(MSBuildRuntimeType)' != 'Full'">false</GeneratePkgDefFile>
+    <IncludeAssemblyInVSIXContainer>true</IncludeAssemblyInVSIXContainer>
+    <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.11.40262" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\XamlDesigner.Contracts\XamlDesigner.Contracts.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Core\XamlDesigner.Core.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Protocol\XamlDesigner.Protocol.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Providers.WinUI3\XamlDesigner.Providers.WinUI3.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="VSPackage.resx">
+      <MergeWithCTO>true</MergeWithCTO>
+      <ManifestResourceName>VSPackage</ManifestResourceName>
+    </EmbeddedResource>
+    <None Include="source.extension.vsixmanifest" />
+  </ItemGroup>
+
+  <Target Name="StageWinUI3DesignHost" AfterTargets="Build">
+    <PropertyGroup>
+      <_DesignHostProject>..\XamlDesigner.WinUI3.DesignHost\XamlDesigner.WinUI3.DesignHost.csproj</_DesignHostProject>
+      <_DesignHostOutDir>..\XamlDesigner.WinUI3.DesignHost\bin\x64\$(Configuration)\net8.0-windows10.0.19041.0\</_DesignHostOutDir>
+    </PropertyGroup>
+    <MSBuild
+      Projects="$(_DesignHostProject)"
+      Targets="Build"
+      Properties="Configuration=$(Configuration);Platform=x64"
+      RemoveProperties="TargetFramework;RuntimeIdentifier" />
+    <ItemGroup>
+      <_DesignHostFiles Include="$(_DesignHostOutDir)**\*" />
+    </ItemGroup>
+    <Copy
+      SourceFiles="@(_DesignHostFiles)"
+      DestinationFiles="@(_DesignHostFiles->'$(OutDir)DesignHost\%(RecursiveDir)%(Filename)%(Extension)')"
+      SkipUnchangedFiles="true" />
+  </Target>
+</Project>

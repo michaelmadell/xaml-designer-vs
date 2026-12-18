@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\XamlDesigner.Core\XamlDesigner.Core.csproj" />
+    <ProjectReference Include="..\..\src\XamlDesigner.Contracts\XamlDesigner.Contracts.csproj" />
+  </ItemGroup>
+
+  <!-- Netstandard2.0 dependencies define IAsyncDisposable in Microsoft.Bcl.AsyncInterfaces; expose its netstandard2.1 type-forwarding facade at compile time on net8.0. -->
+  <Target Name="ExposeBclAsyncInterfacesFacade" AfterTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <Reference Include="@(RuntimeCopyLocalItems)"
+                 Condition="'%(RuntimeCopyLocalItems.NuGetPackageId)' == 'Microsoft.Bcl.AsyncInterfaces'">
+        <Private>false</Private>
+      </Reference>
+    </ItemGroup>
+  </Target>
+</Project>
