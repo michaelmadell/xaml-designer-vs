@@ -1,0 +1,137 @@
+<UserControl x:Class="XamlDesigner.VsExtension.UI.DesignerCanvasControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="#FF1E1E1E"
+             Focusable="True">
+  <UserControl.Resources>
+    <BooleanToVisibilityConverter x:Key="BoolToVis" />
+  </UserControl.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <!-- Zoom Toolbar -->
+    <Border Grid.Row="0"
+            Background="#FF2D2D30"
+            BorderBrush="#FF3F3F46"
+            BorderThickness="0,0,0,1"
+            Padding="8,4">
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <TextBlock Text="Design Surface"
+                   Foreground="#FFD4D4D4"
+                   FontWeight="SemiBold"
+                   VerticalAlignment="Center"
+                   Margin="0,0,16,0" />
+        <Button x:Name="ZoomOutButton"
+                Content="-"
+                Width="24"
+                Height="22"
+                Click="OnZoomOutClick"
+                ToolTip="Zoom Out" />
+        <TextBlock x:Name="ZoomPercentLabel"
+                   Text="{Binding ZoomPercentText, FallbackValue=100%}"
+                   Foreground="#FFD4D4D4"
+                   VerticalAlignment="Center"
+                   Width="46"
+                   TextAlignment="Center" />
+        <Button x:Name="ZoomInButton"
+                Content="+"
+                Width="24"
+                Height="22"
+                Click="OnZoomInClick"
+                ToolTip="Zoom In" />
+        <Button x:Name="ResetZoomButton"
+                Content="100%"
+                Height="22"
+                Padding="6,0"
+                Margin="8,0,0,0"
+                Click="OnResetZoomClick"
+                ToolTip="Reset Zoom and Pan" />
+      </StackPanel>
+    </Border>
+
+    <!-- Unbuilt Project Fallback Banner -->
+    <Border Grid.Row="1"
+            Background="#FF3B2E00"
+            BorderBrush="#FFD7A600"
+            BorderThickness="0,0,0,1"
+            Padding="8,4"
+            Visibility="{Binding IsUnbuiltFallback, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}">
+      <TextBlock Foreground="#FFFFE699"
+                 TextWrapping="Wrap"
+                 Text="Project has not been built yet. Showing fallback preview; build the project to load custom controls and compiled resources." />
+    </Border>
+
+    <!-- Stale Frame & Diagnostics Banner -->
+    <Border Grid.Row="2"
+            Background="#FF3C1F1F"
+            BorderBrush="#FFC94F4F"
+            BorderThickness="0,0,0,1"
+            Padding="8,4"
+            Visibility="{Binding HasDiagnosticsOrStale, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}">
+      <StackPanel>
+        <TextBlock Foreground="#FFF48771"
+                   FontWeight="SemiBold"
+                   Text="Showing last valid frame — fix XAML errors to refresh preview:"
+                   Visibility="{Binding IsStale, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}"
+                   Margin="0,0,0,2" />
+        <ItemsControl ItemsSource="{Binding Diagnostics}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate>
+              <Button Click="OnDiagnosticItemClick"
+                      Tag="{Binding}"
+                      Background="Transparent"
+                      BorderThickness="0"
+                      HorizontalContentAlignment="Left"
+                      Padding="2,1"
+                      Cursor="Hand">
+                <TextBlock Foreground="#FFFFC8C8" TextWrapping="Wrap">
+                  <Run Text="[" />
+                  <Run Text="{Binding Severity, Mode=OneWay}" />
+                  <Run Text=" Ln " />
+                  <Run Text="{Binding Line, Mode=OneWay}" />
+                  <Run Text=", Col " />
+                  <Run Text="{Binding Column, Mode=OneWay}" />
+                  <Run Text="] " />
+                  <Run Text="{Binding Message, Mode=OneWay}" />
+                </TextBlock>
+              </Button>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </Border>
+
+    <!-- Frame Surface + Vector Selection Overlay -->
+    <Grid x:Name="ViewportHost"
+          Grid.Row="3"
+          Background="#FF252526"
+          ClipToBounds="True"
+          MouseLeftButtonDown="OnViewportMouseLeftButtonDown"
+          MouseDown="OnViewportMouseDown"
+          MouseMove="OnViewportMouseMove"
+          MouseUp="OnViewportMouseUp"
+          MouseWheel="OnViewportMouseWheel">
+      <Image x:Name="FrameImage"
+             HorizontalAlignment="Left"
+             VerticalAlignment="Top"
+             Stretch="None"
+             RenderOptions.BitmapScalingMode="HighQuality">
+        <Image.RenderTransform>
+          <TransformGroup>
+            <ScaleTransform x:Name="FrameScaleTransform" ScaleX="1" ScaleY="1" />
+            <TranslateTransform x:Name="FrameTranslateTransform" X="0" Y="0" />
+          </TransformGroup>
+        </Image.RenderTransform>
+      </Image>
+
+      <Canvas x:Name="SelectionOverlayCanvas"
+              IsHitTestVisible="False" />
+    </Grid>
+  </Grid>
+</UserControl>

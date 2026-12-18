@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>XamlDesigner.VsExtension</RootNamespace>
+    <AssemblyName>XamlDesigner.VsExtension</AssemblyName>
+    <CreateVsixContainer>false</CreateVsixContainer>
+    <GeneratePkgDefFile>false</GeneratePkgDefFile>
+    <IncludeAssemblyInVSIXContainer>true</IncludeAssemblyInVSIXContainer>
+    <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.11.40262" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\XamlDesigner.Contracts\XamlDesigner.Contracts.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Core\XamlDesigner.Core.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Protocol\XamlDesigner.Protocol.csproj" />
+    <ProjectReference Include="..\XamlDesigner.Providers.WinUI3\XamlDesigner.Providers.WinUI3.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="source.extension.vsixmanifest" />
+  </ItemGroup>
+</Project>
