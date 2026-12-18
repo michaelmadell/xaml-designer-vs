@@ -183,6 +183,20 @@ public sealed class DesignHostSessionManagerTests
         Assert.Equal(1, launcher.LaunchCount);
     }
 
+    [Fact]
+    public async Task RequestRenderAsync_PopulatesFrameBufferNameMatchingHostRequest()
+    {
+        var launcher = new FakeHostLauncher();
+        var provider = new FakeProvider();
+        await using var manager = new DesignHostSessionManager(provider, TestProjectContext(), launcher, debounceMs: 0);
+
+        var snapshot = await manager.RequestRenderAsync("<Page><Grid /></Page>", 800, 600, 1.0, "Light", CancellationToken.None);
+
+        Assert.True(snapshot.LatestResult.Success);
+        Assert.False(string.IsNullOrWhiteSpace(snapshot.FrameBufferName));
+        Assert.Equal(launcher.LastRenderRequest?.FrameBufferName, snapshot.FrameBufferName);
+    }
+
     private static ProjectContext TestProjectContext() =>
         new(
             projectPath: @"C:\temp\App\App.csproj",

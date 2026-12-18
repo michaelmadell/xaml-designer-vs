@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+using System.ComponentModel.Design;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -17,7 +17,11 @@ namespace XamlDesigner.VsExtension.Editor;
 /// Split-view Visual Studio document window pane hosting the WPF <see cref="DesignerCanvasControl"/>
 /// alongside the native Visual Studio XAML text editor sharing the same <see cref="IVsTextBuffer"/>.
 /// </summary>
-public sealed class XamlDesignerWindowPane : WindowPane, IVsTextLinesEvents
+public sealed class XamlDesignerWindowPane
+    : WindowPane,
+      IVsTextLinesEvents,
+      IOleCommandTarget,
+      IVsUpdateSolutionEvents
 {
     private readonly DesignerViewModel _viewModel;
     private readonly DesignerCanvasControl _canvasControl;
@@ -28,6 +32,8 @@ public sealed class XamlDesignerWindowPane : WindowPane, IVsTextLinesEvents
 
     private IConnectionPoint? _textLinesConnectionPoint;
     private uint _textLinesCookie;
+    private IVsSolutionBuildManager? _solutionBuildManager;
+    private uint _solutionBuildCookie;
     private bool _disposed;
 
     public XamlDesignerWindowPane(
@@ -64,6 +70,7 @@ public sealed class XamlDesignerWindowPane : WindowPane, IVsTextLinesEvents
     {
         base.Initialize();
         ThreadHelper.ThrowIfNotOnUIThread();
+        AttachSolutionBuildEvents();
         TriggerRenderFromBuffer();
     }
 
@@ -83,6 +90,76 @@ public sealed class XamlDesignerWindowPane : WindowPane, IVsTextLinesEvents
         // Attribute/colorizer changes do not alter XAML document text.
     }
 
+    int IOleCommandTarget.QueryStatus(ref Guid pguidCmdGroup, uint cCmds, OLECMD[] prgCmds, IntPtr pCmdText)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (TryGetPrimaryViewCommandTarget() is IOleCommandTarget viewTarget)
+        {
+            var hr = viewTarget.QueryStatus(ref pguidCmdGroup, cCmds, prgCmds, pCmdText);
+            if (hr != (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_NOTSUPPORTED &&
+                hr != (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_UNKNOWNGROUP)
+            {
+                return hr;
+            }
+        }
+
+        if (GetService(typeof(IMenuCommandService)) is IOleCommandTarget menuTarget)
+        {
+            return menuTarget.QueryStatus(ref pguidCmdGroup, cCmds, prgCmds, pCmdText);
+        }
+
+        return (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_NOTSUPPORTED;
+    }
+
+    int IOleCommandTarget.Exec(ref Guid pguidCmdGroup, uint nCmdID, uint nCmdexecopt, IntPtr pvaIn, IntPtr pvaOut)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (TryGetPrimaryViewCommandTarget() is IOleCommandTarget viewTarget)
+        {
+            var hr = viewTarget.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut);
+            if (hr != (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_NOTSUPPORTED &&
+                hr != (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_UNKNOWNGROUP)
+            {
+                return hr;
+            }
+        }
+
+        if (GetService(typeof(IMenuCommandService)) is IOleCommandTarget menuTarget)
+        {
+            return menuTarget.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut);
+        }
+
+        return (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_NOTSUPPORTED;
+    }
+
+    public int UpdateSolution_Begin(ref int pfCancelUpdate) => VSConstants.S_OK;
+
+    public int UpdateSolution_Done(int fSucceeded, int fModified, int fCancelCommand)
+    {
+        if (_disposed || fSucceeded == 0 || fCancelCommand != 0)
+        {
+            return VSConstants.S_OK;
+        }
+
+        _joinableTaskFactory.RunAsync(async () =>
+        {
+            await _viewModel.NotifyProjectBuiltAsync();
+            await _joinableTaskFactory.SwitchToMainThreadAsync();
+            if (!_disposed)
+            {
+                TriggerRenderFromBuffer();
+            }
+        }).FileAndForget("XamlDesigner/XamlDesignerWindowPane/UpdateSolutionDone");
+
+        return VSConstants.S_OK;
+    }
+
+    public int UpdateSolution_StartUpdate(ref int pfCancelUpdate) => VSConstants.S_OK;
+
+    public int UpdateSolution_Cancel() => VSConstants.S_OK;
+
+    public int OnActiveProjectCfgChange(IVsHierarchy pIVsHierarchy) => VSConstants.S_OK;
+
     protected override void Dispose(bool disposing)
     {
         if (!_disposed)
@@ -95,6 +172,7 @@ public sealed class XamlDesignerWindowPane : WindowPane, IVsTextLinesEvents
                 _joinableTaskFactory.RunAsync(async () =>
                 {
                     await _joinableTaskFactory.SwitchToMainThreadAsync();
+                    DetachSolutionBuildEvents();
                     DetachBufferEvents();
                     CloseCodeWindow();
                 }).FileAndForget("XamlDesigner/XamlDesignerWindowPane/Dispose");
@@ -104,6 +182,41 @@ public sealed class XamlDesignerWindowPane : WindowPane, IVsTextLinesEvents
         }
 
         base.Dispose(disposing);
+    }
+
+    private IOleCommandTarget? TryGetPrimaryViewCommandTarget()
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (_codeWindow is not null &&
+            ErrorHandler.Succeeded(_codeWindow.GetPrimaryView(out var textView)) &&
+            textView is IOleCommandTarget commandTarget)
+        {
+            return commandTarget;
+        }
+
+        return null;
+    }
+
+    private void AttachSolutionBuildEvents()
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (GetService(typeof(SVsSolutionBuildManager)) is IVsSolutionBuildManager buildManager &&
+            ErrorHandler.Succeeded(buildManager.AdviseUpdateSolutionEvents(this, out var cookie)))
+        {
+            _solutionBuildManager = buildManager;
+            _solutionBuildCookie = cookie;
+        }
+    }
+
+    private void DetachSolutionBuildEvents()
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (_solutionBuildManager is not null && _solutionBuildCookie != 0)
+        {
+            _solutionBuildManager.UnadviseUpdateSolutionEvents(_solutionBuildCookie);
+            _solutionBuildCookie = 0;
+            _solutionBuildManager = null;
+        }
     }
 
     private void CloseCodeWindow()

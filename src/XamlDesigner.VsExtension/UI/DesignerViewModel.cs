@@ -19,6 +19,8 @@ public sealed class DesignerViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _isUnbuiltFallback;
     private IReadOnlyList<DesignDiagnostic> _diagnostics = Array.Empty<DesignDiagnostic>();
     private SelectionOverlayModel _selectionOverlay = new(Array.Empty<SelectionBoxModel>());
+    private DesignRenderSnapshot? _latestSnapshot;
+    private string? _frameBufferName;
     private RenderResult? _latestResult;
     private RenderResult? _lastGoodResult;
 
@@ -31,6 +33,11 @@ public sealed class DesignerViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <summary>
+    /// Raised when a render pass succeeds and a shared-memory pixel frame is available to read.
+    /// </summary>
+    public event EventHandler<DesignRenderSnapshot>? FrameReady;
 
     public double Zoom
     {
@@ -104,6 +111,29 @@ public sealed class DesignerViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    public DesignRenderSnapshot? LatestSnapshot
+    {
+        get => _latestSnapshot;
+        private set
+        {
+            _latestSnapshot = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string? FrameBufferName
+    {
+        get => _frameBufferName;
+        private set
+        {
+            if (!string.Equals(_frameBufferName, value, StringComparison.Ordinal))
+            {
+                _frameBufferName = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
     public RenderResult? LatestResult
     {
         get => _latestResult;
@@ -169,8 +199,7 @@ public sealed class DesignerViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             snapshot = await _sessionManager
-                .RequestRenderAsync(xaml, width, height, dpiScale, theme, ct)
-                .ConfigureAwait(false);
+                .RequestRenderAsync(xaml, width, height, dpiScale, theme, ct);
         }
         catch (OperationCanceledException)
         {
@@ -207,6 +236,8 @@ public sealed class DesignerViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void ApplySnapshot(DesignRenderSnapshot snapshot)
     {
+        LatestSnapshot = snapshot;
+        FrameBufferName = snapshot.FrameBufferName;
         LatestResult = snapshot.LatestResult;
         LastGoodResult = snapshot.LastGoodResult;
         IsStale = snapshot.IsStale;
@@ -223,6 +254,11 @@ public sealed class DesignerViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         RefreshSelectionOverlay();
+
+        if (snapshot.LatestResult.Success && !string.IsNullOrWhiteSpace(snapshot.FrameBufferName))
+        {
+            FrameReady?.Invoke(this, snapshot);
+        }
     }
 
     private void RefreshSelectionOverlay()

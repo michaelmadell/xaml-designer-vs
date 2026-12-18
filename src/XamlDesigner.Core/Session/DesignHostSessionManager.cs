@@ -12,7 +12,8 @@ public sealed record DesignRenderSnapshot(
     RenderResult LatestResult,
     RenderResult? LastGoodResult,
     bool IsStale,
-    bool IsUnbuiltFallback);
+    bool IsUnbuiltFallback,
+    string? FrameBufferName = null);
 
 /// <summary>
 /// Manages lazy per-project out-of-process DesignHost lifecycle, render debouncing,
@@ -261,7 +262,8 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
                         LatestResult: result,
                         LastGoodResult: result,
                         IsStale: false,
-                        IsUnbuiltFallback: _isUnbuiltFallback);
+                        IsUnbuiltFallback: _isUnbuiltFallback,
+                        FrameBufferName: string.IsNullOrEmpty(_currentFrameBufferName) ? null : _currentFrameBufferName);
                 }
 
                 return CreateFailureSnapshot(result);
@@ -397,7 +399,8 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
             LatestResult: failureResult,
             LastGoodResult: _lastGoodResult,
             IsStale: _lastGoodResult is not null,
-            IsUnbuiltFallback: _isUnbuiltFallback);
+            IsUnbuiltFallback: _isUnbuiltFallback,
+            FrameBufferName: string.IsNullOrEmpty(_currentFrameBufferName) ? null : _currentFrameBufferName);
 
     private static bool HasErrorDiagnostic(IReadOnlyList<DesignDiagnostic> diagnostics)
     {

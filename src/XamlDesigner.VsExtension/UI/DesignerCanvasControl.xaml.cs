@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -8,6 +9,7 @@ using System.Windows.Shapes;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Threading;
 using XamlDesigner.Contracts.Rendering;
+using XamlDesigner.Core.Session;
 using XamlDesigner.Core.Surface;
 using XamlDesigner.Protocol.Transport;
 
@@ -27,6 +29,8 @@ public partial class DesignerCanvasControl : UserControl
 
     private DesignerViewModel? _viewModel;
     private WriteableBitmap? _frameBitmap;
+    private SharedFrameBuffer? _frameBufferReader;
+    private string? _frameBufferName;
     private bool _isPanning;
     private Point _panStartPoint;
     private double _panStartX;
@@ -36,6 +40,7 @@ public partial class DesignerCanvasControl : UserControl
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
+        Unloaded += OnUnloaded;
     }
 
     /// <summary>
@@ -109,19 +114,82 @@ public partial class DesignerCanvasControl : UserControl
         if (_viewModel is not null)
         {
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            _viewModel.FrameReady -= OnViewModelFrameReady;
         }
+
+        DisposeFrameBufferReader();
 
         _viewModel = e.NewValue as DesignerViewModel;
         if (_viewModel is not null)
         {
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+            _viewModel.FrameReady += OnViewModelFrameReady;
             SyncViewportTransform();
             RenderSelectionOverlay(_viewModel.SelectionOverlay);
+
+            if (!string.IsNullOrWhiteSpace(_viewModel.FrameBufferName))
+            {
+                TryLoadFrameFromNamedBuffer(_viewModel.FrameBufferName!);
+            }
         }
         else
         {
             SelectionOverlayCanvas.Children.Clear();
         }
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        DisposeFrameBufferReader();
+    }
+
+    private void OnViewModelFrameReady(object? sender, DesignRenderSnapshot snapshot)
+    {
+        if (string.IsNullOrWhiteSpace(snapshot.FrameBufferName))
+        {
+            return;
+        }
+
+        var bufferName = snapshot.FrameBufferName!;
+        if (!Dispatcher.CheckAccess())
+        {
+            var jtf = JoinableTaskFactory ?? ThreadHelper.JoinableTaskFactory;
+            jtf.RunAsync(async () =>
+            {
+                await jtf.SwitchToMainThreadAsync();
+                TryLoadFrameFromNamedBuffer(bufferName);
+            }).FileAndForget("XamlDesigner/DesignerCanvasControl/OnViewModelFrameReady");
+            return;
+        }
+
+        TryLoadFrameFromNamedBuffer(bufferName);
+    }
+
+    private void TryLoadFrameFromNamedBuffer(string bufferName)
+    {
+        try
+        {
+            if (_frameBufferReader is null || !string.Equals(_frameBufferName, bufferName, StringComparison.Ordinal))
+            {
+                DisposeFrameBufferReader();
+                _frameBufferReader = SharedFrameBuffer.OpenReader(bufferName);
+                _frameBufferName = bufferName;
+            }
+
+            TryUpdateFrame(_frameBufferReader);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or IOException or InvalidDataException or ObjectDisposedException)
+        {
+            // Host may not have created the MMF yet or may have recycled; reset reader for next frame.
+            DisposeFrameBufferReader();
+        }
+    }
+
+    private void DisposeFrameBufferReader()
+    {
+        _frameBufferReader?.Dispose();
+        _frameBufferReader = null;
+        _frameBufferName = null;
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)

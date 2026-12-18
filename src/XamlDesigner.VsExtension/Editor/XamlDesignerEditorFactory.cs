@@ -148,6 +148,55 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
         _vsServiceProvider = null;
     }
 
+    /// <summary>
+    /// Builds a <see cref="ProjectContext"/> from project file metadata and optional VS build property overrides,
+    /// resolving built output assemblies from MSBuild output paths when evaluated <c>TargetPath</c> is unavailable.
+    /// </summary>
+    public static ProjectContext BuildProjectContext(
+        string projectPath,
+        string? targetFrameworkOverride = null,
+        string? outputAssemblyPathOverride = null,
+        string? outputPathOverride = null,
+        bool? useWinUIOverride = null,
+        bool? isPackagedOverride = null,
+        string? activeConfiguration = null)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+        {
+            throw new ArgumentException("Project path must not be empty.", nameof(projectPath));
+        }
+
+        var projectDir = Path.GetDirectoryName(projectPath) ?? string.Empty;
+        var language = InferLanguageFromProjectPath(projectPath);
+        var projectMeta = ReadProjectFileMetadata(projectPath);
+
+        var targetFramework = !string.IsNullOrWhiteSpace(targetFrameworkOverride)
+            ? targetFrameworkOverride!
+            : projectMeta.TargetFramework;
+
+        var useWinUI = useWinUIOverride ?? projectMeta.UseWinUI;
+        var isPackaged = isPackagedOverride ?? projectMeta.IsPackaged;
+
+        var outputAssemblyPath = ResolveOutputAssemblyPath(
+            projectPath,
+            projectDir,
+            targetFramework,
+            projectMeta.AssemblyName,
+            outputAssemblyPathOverride,
+            outputPathOverride ?? projectMeta.OutputPath,
+            activeConfiguration);
+
+        return new ProjectContext(
+            projectPath: projectPath,
+            projectDirectory: projectDir,
+            targetFramework: targetFramework,
+            outputAssemblyPath: outputAssemblyPath,
+            isPackaged: isPackaged,
+            useWinUI: useWinUI,
+            packageReferences: projectMeta.PackageReferences,
+            language: language);
+    }
+
     private IVsTextLines? CreateVsTextBuffer()
     {
         ThreadHelper.ThrowIfNotOnUIThread();
@@ -212,9 +261,32 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
         try
         {
             var codeWindow = (IVsCodeWindow)Marshal.GetObjectForIUnknown(windowPtr);
+            if (codeWindow is IObjectWithSite objectWithSite &&
+                _vsServiceProvider.GetService(typeof(IOleServiceProvider)) is IOleServiceProvider oleSp)
+            {
+                objectWithSite.SetSite(oleSp);
+            }
+
             if (ErrorHandler.Failed(codeWindow.SetBuffer(textLines)))
             {
                 return null;
+            }
+
+            if (codeWindow is IVsCodeWindowEx codeWindowEx)
+            {
+                var initView = new INITVIEW[1];
+                initView[0].fSelectionMargin = 1;
+                initView[0].fWidgetMargin = 1;
+                initView[0].fVirtualSpace = 0;
+                initView[0].fDragDropMove = 1;
+
+                codeWindowEx.Initialize(
+                    (uint)_codewindowbehaviorflags.CWB_DEFAULT,
+                    VSUSERCONTEXTATTRIBUTEUSAGE.VSUC_Usage_Filter,
+                    string.Empty,
+                    string.Empty,
+                    0,
+                    initView);
             }
 
             return codeWindow;
@@ -225,7 +297,7 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
         }
     }
 
-    private static ProjectContext? TryExtractProjectContext(IVsHierarchy? hierarchy)
+    private ProjectContext? TryExtractProjectContext(IVsHierarchy? hierarchy)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
         if (hierarchy is null)
@@ -245,30 +317,51 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
             return null;
         }
 
-        var projectDir = Path.GetDirectoryName(projectPath) ?? string.Empty;
-        var language = InferLanguageFromProjectPath(projectPath!);
+        var activeConfigName = TryGetActiveConfigurationName(hierarchy);
+        var targetFramework = GetBuildProperty(hierarchy, "TargetFramework", activeConfigName);
+        var outputAssemblyPath = GetBuildProperty(hierarchy, "TargetPath", activeConfigName);
+        var outputPath = GetBuildProperty(hierarchy, "OutputPath", activeConfigName);
+        var useWinUIValue = GetBuildProperty(hierarchy, "UseWinUI", activeConfigName);
+        var packageTypeValue = GetBuildProperty(hierarchy, "WindowsPackageType", activeConfigName);
 
-        var targetFramework = GetBuildProperty(hierarchy, "TargetFramework") ?? string.Empty;
-        var outputAssemblyPath = GetBuildProperty(hierarchy, "TargetPath") ?? string.Empty;
-        var useWinUIValue = GetBuildProperty(hierarchy, "UseWinUI");
-        var packageTypeValue = GetBuildProperty(hierarchy, "WindowsPackageType");
+        bool? useWinUI = !string.IsNullOrWhiteSpace(useWinUIValue)
+            ? string.Equals(useWinUIValue, "true", StringComparison.OrdinalIgnoreCase)
+            : null;
+        bool? isPackaged = !string.IsNullOrWhiteSpace(packageTypeValue)
+            ? !string.Equals(packageTypeValue, "None", StringComparison.OrdinalIgnoreCase)
+            : null;
 
-        var useWinUI = string.Equals(useWinUIValue, "true", StringComparison.OrdinalIgnoreCase);
-        var isPackaged = !string.Equals(packageTypeValue, "None", StringComparison.OrdinalIgnoreCase);
-        var packageReferences = ReadPackageReferenceIds(projectPath!);
-
-        return new ProjectContext(
-            projectPath: projectPath!,
-            projectDirectory: projectDir,
-            targetFramework: targetFramework,
-            outputAssemblyPath: outputAssemblyPath,
-            isPackaged: isPackaged,
-            useWinUI: useWinUI,
-            packageReferences: packageReferences,
-            language: language);
+        return BuildProjectContext(
+            projectPath!,
+            targetFrameworkOverride: targetFramework,
+            outputAssemblyPathOverride: outputAssemblyPath,
+            outputPathOverride: outputPath,
+            useWinUIOverride: useWinUI,
+            isPackagedOverride: isPackaged,
+            activeConfiguration: activeConfigName);
     }
 
-    private static string? GetBuildProperty(IVsHierarchy hierarchy, string propertyName)
+    private string? TryGetActiveConfigurationName(IVsHierarchy hierarchy)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (_vsServiceProvider?.GetService(typeof(SVsSolutionBuildManager)) is not IVsSolutionBuildManager buildManager)
+        {
+            return null;
+        }
+
+        var cfgArray = new IVsProjectCfg[1];
+        if (ErrorHandler.Succeeded(buildManager.FindActiveProjectCfg(IntPtr.Zero, IntPtr.Zero, hierarchy, cfgArray)) &&
+            cfgArray[0] is not null &&
+            ErrorHandler.Succeeded(cfgArray[0].get_CanonicalName(out var canonicalName)) &&
+            !string.IsNullOrWhiteSpace(canonicalName))
+        {
+            return canonicalName;
+        }
+
+        return null;
+    }
+
+    private static string? GetBuildProperty(IVsHierarchy hierarchy, string propertyName, string? activeConfigName)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
         if (hierarchy is not IVsBuildPropertyStorage propertyStorage)
@@ -276,13 +369,176 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
             return null;
         }
 
-        return ErrorHandler.Succeeded(propertyStorage.GetPropertyValue(
-                   propertyName,
-                   string.Empty,
-                   (uint)_PersistStorageType.PST_PROJECT_FILE,
-                   out var value))
-            ? value
-            : null;
+        // Try active configuration first, then unconditioned project/user properties.
+        if (!string.IsNullOrWhiteSpace(activeConfigName) &&
+            ErrorHandler.Succeeded(propertyStorage.GetPropertyValue(
+                propertyName,
+                activeConfigName,
+                (uint)_PersistStorageType.PST_PROJECT_FILE,
+                out var configValue)) &&
+            !string.IsNullOrWhiteSpace(configValue))
+        {
+            return configValue;
+        }
+
+        if (ErrorHandler.Succeeded(propertyStorage.GetPropertyValue(
+                propertyName,
+                string.Empty,
+                (uint)_PersistStorageType.PST_PROJECT_FILE,
+                out var projectValue)) &&
+            !string.IsNullOrWhiteSpace(projectValue))
+        {
+            return projectValue;
+        }
+
+        if (ErrorHandler.Succeeded(propertyStorage.GetPropertyValue(
+                propertyName,
+                activeConfigName ?? string.Empty,
+                (uint)_PersistStorageType.PST_USER_FILE,
+                out var userValue)) &&
+            !string.IsNullOrWhiteSpace(userValue))
+        {
+            return userValue;
+        }
+
+        return null;
+    }
+
+    private static string ResolveOutputAssemblyPath(
+        string projectPath,
+        string projectDir,
+        string targetFramework,
+        string? assemblyName,
+        string? targetPathOverride,
+        string? outputPath,
+        string? activeConfiguration)
+    {
+        if (!string.IsNullOrWhiteSpace(targetPathOverride))
+        {
+            var candidate = Path.IsPathRooted(targetPathOverride)
+                ? targetPathOverride!
+                : Path.Combine(projectDir, targetPathOverride!);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        var effectiveAssemblyName = !string.IsNullOrWhiteSpace(assemblyName)
+            ? assemblyName!
+            : Path.GetFileNameWithoutExtension(projectPath);
+
+        if (string.IsNullOrWhiteSpace(effectiveAssemblyName) || string.IsNullOrWhiteSpace(projectDir))
+        {
+            return targetPathOverride ?? string.Empty;
+        }
+
+        var dllFileName = effectiveAssemblyName + ".dll";
+
+        // 1. Check explicit OutputPath if provided.
+        if (!string.IsNullOrWhiteSpace(outputPath))
+        {
+            var outputBase = Path.IsPathRooted(outputPath)
+                ? outputPath!
+                : Path.Combine(projectDir, outputPath!);
+            var direct = Path.Combine(outputBase, dllFileName);
+            if (File.Exists(direct))
+            {
+                return direct;
+            }
+
+            if (!string.IsNullOrWhiteSpace(targetFramework))
+            {
+                var withTfm = Path.Combine(outputBase, targetFramework, dllFileName);
+                if (File.Exists(withTfm))
+                {
+                    return withTfm;
+                }
+            }
+        }
+
+        // 2. Probe standard MSBuild bin output layouts (including WinUI 3 platform & RID folders).
+        ParseConfigurationAndPlatform(activeConfiguration, out var preferredConfig, out var preferredPlatform);
+
+        var configs = preferredConfig is not null
+            ? new[] { preferredConfig, "Debug", "Release" }.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            : new[] { "Debug", "Release" };
+
+        var platforms = preferredPlatform is not null
+            ? new[] { preferredPlatform, string.Empty, "x64", "ARM64", "x86" }.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            : new[] { string.Empty, "x64", "ARM64", "x86" };
+
+        var rids = new[] { string.Empty, "win-x64", "win-arm64", "win-x86" };
+
+        var binDir = Path.Combine(projectDir, "bin");
+        if (Directory.Exists(binDir))
+        {
+            foreach (var config in configs)
+            {
+                foreach (var platform in platforms)
+                {
+                    var baseDir = string.IsNullOrEmpty(platform)
+                        ? Path.Combine(binDir, config)
+                        : Path.Combine(binDir, platform, config);
+
+                    if (!string.IsNullOrWhiteSpace(targetFramework))
+                    {
+                        foreach (var rid in rids)
+                        {
+                            var probe = string.IsNullOrEmpty(rid)
+                                ? Path.Combine(baseDir, targetFramework, dllFileName)
+                                : Path.Combine(baseDir, targetFramework, rid, dllFileName);
+                            if (File.Exists(probe))
+                            {
+                                return probe;
+                            }
+                        }
+                    }
+
+                    var flatProbe = Path.Combine(baseDir, dllFileName);
+                    if (File.Exists(flatProbe))
+                    {
+                        return flatProbe;
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetPathOverride))
+        {
+            return targetPathOverride!;
+        }
+
+        return !string.IsNullOrWhiteSpace(targetFramework)
+            ? Path.Combine(binDir, configs[0], targetFramework, dllFileName)
+            : Path.Combine(binDir, configs[0], dllFileName);
+    }
+
+    private static void ParseConfigurationAndPlatform(
+        string? canonicalConfig,
+        out string? configuration,
+        out string? platform)
+    {
+        configuration = null;
+        platform = null;
+        if (string.IsNullOrWhiteSpace(canonicalConfig))
+        {
+            return;
+        }
+
+        var parts = canonicalConfig!.Split('|');
+        if (parts.Length >= 1 && !string.IsNullOrWhiteSpace(parts[0]))
+        {
+            configuration = parts[0].Trim();
+        }
+
+        if (parts.Length >= 2 &&
+            !string.IsNullOrWhiteSpace(parts[1]) &&
+            !string.Equals(parts[1].Trim(), "AnyCPU", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(parts[1].Trim(), "Any CPU", StringComparison.OrdinalIgnoreCase))
+        {
+            platform = parts[1].Trim();
+        }
     }
 
     private static string InferLanguageFromProjectPath(string projectPath)
@@ -306,17 +562,34 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
         return string.Empty;
     }
 
-    private static IReadOnlyList<string> ReadPackageReferenceIds(string projectPath)
+    private static ProjectFileMetadata ReadProjectFileMetadata(string projectPath)
     {
         if (!File.Exists(projectPath))
         {
-            return Array.Empty<string>();
+            return ProjectFileMetadata.Empty;
         }
 
         try
         {
             var doc = XDocument.Load(projectPath);
-            var ids = doc.Descendants()
+            var targetFramework = FindFirstProperty(doc, "TargetFramework");
+            if (string.IsNullOrWhiteSpace(targetFramework))
+            {
+                var targetFrameworks = FindFirstProperty(doc, "TargetFrameworks");
+                if (!string.IsNullOrWhiteSpace(targetFrameworks))
+                {
+                    targetFramework = targetFrameworks!
+                        .Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries)
+                        .FirstOrDefault()?.Trim() ?? string.Empty;
+                }
+            }
+
+            var assemblyName = FindFirstProperty(doc, "AssemblyName");
+            var outputPath = FindFirstProperty(doc, "OutputPath");
+            var useWinUI = string.Equals(FindFirstProperty(doc, "UseWinUI"), "true", StringComparison.OrdinalIgnoreCase);
+            var isPackaged = !string.Equals(FindFirstProperty(doc, "WindowsPackageType"), "None", StringComparison.OrdinalIgnoreCase);
+
+            var packageRefs = doc.Descendants()
                 .Where(e => string.Equals(e.Name.LocalName, "PackageReference", StringComparison.OrdinalIgnoreCase))
                 .Select(e => e.Attribute("Include")?.Value ?? e.Attribute("Update")?.Value)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
@@ -324,13 +597,25 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            return ids;
+            return new ProjectFileMetadata(
+                targetFramework ?? string.Empty,
+                assemblyName,
+                outputPath,
+                useWinUI,
+                isPackaged,
+                packageRefs);
         }
         catch
         {
-            return Array.Empty<string>();
+            return ProjectFileMetadata.Empty;
         }
     }
+
+    private static string? FindFirstProperty(XDocument doc, string propertyName) =>
+        doc.Descendants()
+            .Where(e => string.Equals(e.Name.LocalName, propertyName, StringComparison.OrdinalIgnoreCase))
+            .Select(e => e.Value?.Trim())
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
 
     private static IReadOnlyList<IXamlFrameworkProvider> CreateDefaultProviders()
     {
@@ -340,5 +625,39 @@ public sealed class XamlDesignerEditorFactory : IVsEditorFactory, IDisposable
         {
             new WinUI3FrameworkProvider(hostExePath)
         };
+    }
+
+    private sealed class ProjectFileMetadata
+    {
+        public static readonly ProjectFileMetadata Empty = new(
+            string.Empty,
+            null,
+            null,
+            false,
+            true,
+            Array.Empty<string>());
+
+        public ProjectFileMetadata(
+            string targetFramework,
+            string? assemblyName,
+            string? outputPath,
+            bool useWinUI,
+            bool isPackaged,
+            IReadOnlyList<string> packageReferences)
+        {
+            TargetFramework = targetFramework;
+            AssemblyName = assemblyName;
+            OutputPath = outputPath;
+            UseWinUI = useWinUI;
+            IsPackaged = isPackaged;
+            PackageReferences = packageReferences;
+        }
+
+        public string TargetFramework { get; }
+        public string? AssemblyName { get; }
+        public string? OutputPath { get; }
+        public bool UseWinUI { get; }
+        public bool IsPackaged { get; }
+        public IReadOnlyList<string> PackageReferences { get; }
     }
 }

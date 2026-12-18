@@ -1,10 +1,12 @@
 using System.IO;
+using System.Threading;
 using XamlDesigner.Contracts.Extensibility;
 using XamlDesigner.Contracts.Geometry;
 using XamlDesigner.Contracts.Rendering;
 using XamlDesigner.Core.Session;
 using XamlDesigner.Core.Surface;
 using XamlDesigner.Protocol.Rpc;
+using XamlDesigner.Protocol.Transport;
 using XamlDesigner.Providers.WinUI3;
 using XamlDesigner.VsExtension.UI;
 using Xunit;
@@ -187,6 +189,123 @@ public sealed class DesignerViewModelTests
         var miss = vm.HandleCanvasClick(900, 900);
         Assert.Null(miss);
         Assert.Empty(vm.SelectionOverlay.Boxes);
+    }
+
+    [Fact]
+    public async Task UpdateXamlAsync_SurfacesFrameBufferNameAndRaisesFrameReady()
+    {
+        var rootNode = new VisualNodeInfo(
+            "root",
+            "Grid",
+            null,
+            new TextSpan(0, 10),
+            new DesignRect(0, 0, 2, 2),
+            LayoutContainerKind.Grid);
+
+        SharedFrameBuffer? hostWriter = null;
+        var launcher = new FakeLauncher(req =>
+        {
+            hostWriter ??= SharedFrameBuffer.CreateWriter(req.FrameBufferName, 1024);
+            var pixels = new byte[2 * 2 * 4];
+            pixels[0] = 0xAA;
+            pixels[3] = 0xFF;
+            hostWriter.WriteFrame(1, 2, 2, 1.0, pixels);
+            return new RenderResult(true, 1, 2, 2, 1.0, rootNode);
+        });
+
+        try
+        {
+            await using var session = CreateSession(launcher, outputAssemblyPath: typeof(DesignerViewModelTests).Assembly.Location);
+            var vm = new DesignerViewModel(session);
+
+            DesignRenderSnapshot? readySnapshot = null;
+            vm.FrameReady += (_, snapshot) => readySnapshot = snapshot;
+
+            await vm.UpdateXamlAsync("<Grid />", width: 2, height: 2);
+
+            Assert.False(string.IsNullOrWhiteSpace(vm.FrameBufferName));
+            Assert.NotNull(vm.LatestSnapshot);
+            Assert.Equal(vm.FrameBufferName, vm.LatestSnapshot!.FrameBufferName);
+            Assert.NotNull(readySnapshot);
+            Assert.Equal(vm.FrameBufferName, readySnapshot!.FrameBufferName);
+
+            using var reader = SharedFrameBuffer.OpenReader(vm.FrameBufferName!);
+            Assert.True(reader.TryReadFrame(out var header, out var readPixels));
+            Assert.Equal(2, header.Width);
+            Assert.Equal(2, header.Height);
+            Assert.Equal(0xAA, readPixels[0]);
+            Assert.Equal(0xFF, readPixels[3]);
+        }
+        finally
+        {
+            hostWriter?.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task UpdateXamlAsync_AppliesSnapshotOnCallerSynchronizationContext()
+    {
+        var rootNode = new VisualNodeInfo(
+            "root",
+            "Grid",
+            null,
+            new TextSpan(0, 10),
+            new DesignRect(0, 0, 100, 100),
+            LayoutContainerKind.Grid);
+
+        var launcher = new FakeLauncher(_ => new RenderResult(true, 1, 100, 100, 1.0, rootNode));
+        await using var session = CreateSession(launcher, outputAssemblyPath: typeof(DesignerViewModelTests).Assembly.Location);
+        var vm = new DesignerViewModel(session);
+
+        var previousContext = SynchronizationContext.Current;
+        var capturingContext = new TrackingSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(capturingContext);
+        try
+        {
+            var propertyChangedOnContext = false;
+            var frameReadyOnContext = false;
+
+            vm.PropertyChanged += (_, _) =>
+            {
+                if (SynchronizationContext.Current == capturingContext)
+                {
+                    propertyChangedOnContext = true;
+                }
+            };
+            vm.FrameReady += (_, _) =>
+            {
+                if (SynchronizationContext.Current == capturingContext)
+                {
+                    frameReadyOnContext = true;
+                }
+            };
+
+            await vm.UpdateXamlAsync("<Grid />");
+
+            Assert.True(propertyChangedOnContext);
+            Assert.True(frameReadyOnContext);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+    }
+
+    private sealed class TrackingSynchronizationContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                d(state);
+            }
+            finally
+            {
+                SetSynchronizationContext(previous);
+            }
+        }
     }
 
     private static DesignHostSessionManager CreateSession(FakeLauncher launcher, string outputAssemblyPath)
