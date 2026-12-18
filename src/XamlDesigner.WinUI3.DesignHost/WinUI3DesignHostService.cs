@@ -1,11 +1,14 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Windows.ApplicationModel.DynamicDependency;
@@ -28,7 +31,7 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
 {
     private const string WinUI3FrameworkId = "winui3";
     private const string WinUI3XmlNamespace = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
-    private const int DefaultFrameBufferCapacityBytes = 4096 * 2160 * 4;
+    private const int DefaultFrameBufferCapacityBytes = 35 * 1024 * 1024;
 
     private static readonly Regex LinePositionRegex = new(
         @"(?:Line|line)\s*[:=]?\s*(?<line>\d+)\s*[,;]?\s*(?:Position|position|Column|column|Col|col)\s*[:=]?\s*(?<col>\d+)",
@@ -482,32 +485,49 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
             ApplyTheme(hostContainer, request.Theme);
 
             hostContainer.Children.Add(rootElement);
-            hostContainer.Measure(new Size(request.ViewportWidth, request.ViewportHeight));
-            hostContainer.Arrange(new Rect(0, 0, request.ViewportWidth, request.ViewportHeight));
-            hostContainer.UpdateLayout();
 
-            var rootNode = WinUI3VisualTreeExtractor.Extract(rootElement);
+            var rootHost = _dispatcher.RootHostGrid;
+            if (rootHost is not null)
+            {
+                rootHost.Width = request.ViewportWidth;
+                rootHost.Height = request.ViewportHeight;
+                rootHost.Children.Clear();
+                rootHost.Children.Add(hostContainer);
+            }
 
-            var renderTarget = new RenderTargetBitmap();
-            await renderTarget.RenderAsync(hostContainer, pixelWidth, pixelHeight);
-            var pixelBuffer = await renderTarget.GetPixelsAsync();
+            try
+            {
+                hostContainer.Measure(new Size(request.ViewportWidth, request.ViewportHeight));
+                hostContainer.Arrange(new Rect(0, 0, request.ViewportWidth, request.ViewportHeight));
+                hostContainer.UpdateLayout();
 
-            var renderedWidth = renderTarget.PixelWidth > 0 ? renderTarget.PixelWidth : pixelWidth;
-            var renderedHeight = renderTarget.PixelHeight > 0 ? renderTarget.PixelHeight : pixelHeight;
-            var bgraBytes = pixelBuffer.ToArray();
+                var rootNode = WinUI3VisualTreeExtractor.Extract(rootElement);
 
-            var writer = EnsureFrameBufferWriter(frameBufferName, checked(renderedWidth * renderedHeight * 4));
-            var sequence = Interlocked.Increment(ref _frameSequence);
-            writer.WriteFrame(sequence, renderedWidth, renderedHeight, dpiScale, bgraBytes);
+                var renderTarget = new RenderTargetBitmap();
+                await renderTarget.RenderAsync(hostContainer, pixelWidth, pixelHeight);
+                var pixelBuffer = await renderTarget.GetPixelsAsync();
 
-            return new RenderResult(
-                success: true,
-                frameSequence: sequence,
-                pixelWidth: renderedWidth,
-                pixelHeight: renderedHeight,
-                dpiScale: dpiScale,
-                rootNode: rootNode,
-                diagnostics: diagnostics);
+                var renderedWidth = renderTarget.PixelWidth > 0 ? renderTarget.PixelWidth : pixelWidth;
+                var renderedHeight = renderTarget.PixelHeight > 0 ? renderTarget.PixelHeight : pixelHeight;
+                var bgraBytes = pixelBuffer.ToArray();
+
+                var writer = EnsureFrameBufferWriter(frameBufferName, checked(renderedWidth * renderedHeight * 4));
+                var sequence = Interlocked.Increment(ref _frameSequence);
+                writer.WriteFrame(sequence, renderedWidth, renderedHeight, dpiScale, bgraBytes);
+
+                return new RenderResult(
+                    success: true,
+                    frameSequence: sequence,
+                    pixelWidth: renderedWidth,
+                    pixelHeight: renderedHeight,
+                    dpiScale: dpiScale,
+                    rootNode: rootNode,
+                    diagnostics: diagnostics);
+            }
+            finally
+            {
+                rootHost?.Children.Remove(hostContainer);
+            }
         }
         catch (Exception ex)
         {
@@ -651,18 +671,29 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
     }
 
     /// <summary>
-    /// Dedicated STA UI-thread dispatcher backed by WinUI 3 <see cref="DispatcherQueueController"/>.
+    /// Dedicated STA UI-thread dispatcher backed by WinUI 3 <see cref="DispatcherQueueController"/>,
+    /// <see cref="WindowsXamlManager"/>, and an offscreen <see cref="DesktopWindowXamlSource"/> visual root.
     /// Fails gracefully in headless environments where the Windows App SDK runtime is not bootstrapped.
     /// </summary>
     private sealed class WinUI3StaDispatcher : IDisposable
     {
+        private const uint WsPopup = 0x80000000;
+        private const uint WsExToolWindow = 0x00000080;
+        private const uint WsExNoActivate = 0x08000000;
+
         private readonly object _initLock = new();
         private bool _initialized;
         private bool _bootstrapped;
         private bool _disposed;
         private DispatcherQueueController? _controller;
         private DispatcherQueue? _queue;
+        private WindowsXamlManager? _xamlManager;
+        private DesktopWindowXamlSource? _xamlSource;
+        private Grid? _rootHostGrid;
+        private nint _hostHwnd;
         private Exception? _bootstrapError;
+
+        public Grid? RootHostGrid => _rootHostGrid;
 
         public async Task<T> InvokeAsync<T>(Func<Task<T>> action, CancellationToken ct)
         {
@@ -742,6 +773,8 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
                     _bootstrapped = true;
                     _controller = DispatcherQueueController.CreateOnDedicatedThread();
                     _queue = _controller.DispatcherQueue;
+
+                    InitializeXamlRuntimeOnStaThread(_queue);
                 }
                 catch (Exception ex)
                 {
@@ -754,9 +787,134 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
             }
         }
 
+        private void InitializeXamlRuntimeOnStaThread(DispatcherQueue queue)
+        {
+            using var ready = new ManualResetEventSlim(false);
+            Exception? staInitError = null;
+
+            var enqueued = queue.TryEnqueue(() =>
+            {
+                try
+                {
+                    _xamlManager = WindowsXamlManager.InitializeForCurrentThread();
+
+                    _hostHwnd = CreateWindowExW(
+                        WsExToolWindow | WsExNoActivate,
+                        "STATIC",
+                        "XamlDesignerOffscreenHost",
+                        WsPopup,
+                        -32000,
+                        -32000,
+                        1,
+                        1,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        IntPtr.Zero);
+
+                    if (_hostHwnd == IntPtr.Zero)
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to create offscreen Win32 host window for WinUI 3 DesktopWindowXamlSource.");
+                    }
+
+                    var windowId = Win32Interop.GetWindowIdFromWindow(_hostHwnd);
+                    _xamlSource = new DesktopWindowXamlSource();
+                    _xamlSource.Initialize(windowId);
+
+                    var rootGrid = new Grid();
+                    rootGrid.Resources.MergedDictionaries.Add(new XamlControlsResources());
+                    _xamlSource.Content = rootGrid;
+                    _rootHostGrid = rootGrid;
+                }
+                catch (Exception ex)
+                {
+                    staInitError = ex;
+                    CleanupXamlRuntimeOnStaThread();
+                }
+                finally
+                {
+                    ready.Set();
+                }
+            });
+
+            if (!enqueued)
+            {
+                throw new InvalidOperationException("Failed to enqueue WinUI 3 XAML runtime initialization onto the STA DispatcherQueue.");
+            }
+
+            if (!ready.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("Timed out waiting for WinUI 3 XAML runtime initialization on the STA thread.");
+            }
+
+            if (staInitError is not null)
+            {
+                throw staInitError;
+            }
+        }
+
+        private void CleanupXamlRuntimeOnStaThread()
+        {
+            try
+            {
+                if (_rootHostGrid is not null)
+                {
+                    _rootHostGrid.Children.Clear();
+                    _rootHostGrid = null;
+                }
+            }
+            catch (Exception)
+            {
+                _rootHostGrid = null;
+            }
+
+            try
+            {
+                _xamlSource?.Dispose();
+            }
+            catch (Exception)
+            {
+                // Ignore teardown failures during host shutdown.
+            }
+            finally
+            {
+                _xamlSource = null;
+            }
+
+            try
+            {
+                _xamlManager?.Dispose();
+            }
+            catch (Exception)
+            {
+                // Ignore teardown failures during host shutdown.
+            }
+            finally
+            {
+                _xamlManager = null;
+            }
+
+            if (_hostHwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    DestroyWindow(_hostHwnd);
+                }
+                catch (Exception)
+                {
+                    // Ignore Win32 window destroy failures during host shutdown.
+                }
+                finally
+                {
+                    _hostHwnd = IntPtr.Zero;
+                }
+            }
+        }
+
         public void Dispose()
         {
             DispatcherQueueController? controller;
+            DispatcherQueue? queue;
             bool shouldShutdownBootstrap;
             lock (_initLock)
             {
@@ -767,10 +925,37 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
 
                 _disposed = true;
                 controller = _controller;
+                queue = _queue;
                 _controller = null;
                 _queue = null;
                 shouldShutdownBootstrap = _bootstrapped;
                 _bootstrapped = false;
+            }
+
+            if (queue is not null)
+            {
+                try
+                {
+                    using var cleanedUp = new ManualResetEventSlim(false);
+                    if (queue.TryEnqueue(() =>
+                    {
+                        try
+                        {
+                            CleanupXamlRuntimeOnStaThread();
+                        }
+                        finally
+                        {
+                            cleanedUp.Set();
+                        }
+                    }))
+                    {
+                        cleanedUp.Wait(TimeSpan.FromSeconds(2));
+                    }
+                }
+                catch (Exception)
+                {
+                    // Ignore STA teardown failures during host shutdown.
+                }
             }
 
             if (controller is not null)
@@ -797,5 +982,24 @@ public sealed class WinUI3DesignHostService : IDesignHostRpc, IDisposable
                 }
             }
         }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern nint CreateWindowExW(
+            uint dwExStyle,
+            string lpClassName,
+            string lpWindowName,
+            uint dwStyle,
+            int x,
+            int y,
+            int nWidth,
+            int nHeight,
+            nint hWndParent,
+            nint hMenu,
+            nint hInstance,
+            nint lpParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyWindow(nint hWnd);
     }
 }

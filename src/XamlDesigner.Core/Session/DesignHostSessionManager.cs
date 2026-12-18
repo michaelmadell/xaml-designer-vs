@@ -1,4 +1,5 @@
 using XamlDesigner.Contracts.Extensibility;
+using XamlDesigner.Contracts.Geometry;
 using XamlDesigner.Contracts.Rendering;
 using XamlDesigner.Core.Xaml;
 using XamlDesigner.Protocol.Rpc;
@@ -22,6 +23,8 @@ public sealed record DesignRenderSnapshot(
 public sealed class DesignHostSessionManager : IAsyncDisposable
 {
     public const int MaxConsecutiveCrashes = 3;
+    public const long DefaultFrameBufferCapacityBytes = 35L * 1024 * 1024;
+    private const int FrameHeaderSizeBytes = 32;
 
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
 
@@ -34,7 +37,10 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
 
     private CancellationTokenSource? _activeRequestCts;
     private IDesignHostProcess? _currentHost;
+    private string _currentSessionToken = string.Empty;
     private string _currentFrameBufferName = string.Empty;
+    private int _frameBufferVersion;
+    private long _currentFrameBufferCapacityBytes;
     private bool _isUnbuiltFallback;
     private int _consecutiveCrashes;
     private RenderResult? _lastGoodResult;
@@ -116,6 +122,10 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
 
             token.ThrowIfCancellationRequested();
 
+            var parsedModel = XamlSourceParser.Parse(xaml);
+            var effectiveWidth = parsedModel.DesignWidth is > 0 ? parsedModel.DesignWidth.Value : width;
+            var effectiveHeight = parsedModel.DesignHeight is > 0 ? parsedModel.DesignHeight.Value : height;
+
             var rewritten = DesignXamlRewriter.RewriteForHost(xaml);
             var hasSyntaxErrors = HasErrorDiagnostic(rewritten.Diagnostics) || string.IsNullOrWhiteSpace(rewritten.HostXaml);
 
@@ -133,7 +143,14 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
                     return CreateFailureSnapshot(RenderResult.Failure(syntaxDiagnostics));
                 }
 
-                return await RenderWithRecoveryAsync(rewritten.HostXaml, width, height, dpiScale, theme, token)
+                return await RenderWithRecoveryAsync(
+                        rewritten.HostXaml,
+                        rewritten.DesignIdToSpan,
+                        effectiveWidth,
+                        effectiveHeight,
+                        dpiScale,
+                        theme,
+                        token)
                     .ConfigureAwait(false);
             }
             finally
@@ -202,6 +219,7 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
 
     private async Task<DesignRenderSnapshot> RenderWithRecoveryAsync(
         string hostXaml,
+        IReadOnlyDictionary<string, TextSpan> designIdToSpan,
         double width,
         double height,
         double dpiScale,
@@ -234,6 +252,8 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
                     await LaunchAndInitializeHostAsync(ct).ConfigureAwait(false);
                 }
 
+                EnsureFrameBufferCapacity(width, height, dpiScale);
+
                 var request = new RenderXamlRequest(
                     hostXaml,
                     width,
@@ -257,6 +277,19 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
 
                 if (result.Success)
                 {
+                    if (result.RootNode is not null)
+                    {
+                        var hydratedRoot = HydrateVisualNodeSpans(result.RootNode, designIdToSpan);
+                        result = new RenderResult(
+                            success: result.Success,
+                            frameSequence: result.FrameSequence,
+                            pixelWidth: result.PixelWidth,
+                            pixelHeight: result.PixelHeight,
+                            dpiScale: result.DpiScale,
+                            rootNode: hydratedRoot,
+                            diagnostics: result.Diagnostics);
+                    }
+
                     _lastGoodResult = result;
                     return new DesignRenderSnapshot(
                         LatestResult: result,
@@ -308,8 +341,59 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
         }
 
         _currentHost = host;
+        _currentSessionToken = token;
+        _frameBufferVersion = 0;
         _currentFrameBufferName = mmfName;
+        _currentFrameBufferCapacityBytes = DefaultFrameBufferCapacityBytes;
         _isUnbuiltFallback = spec.IsUnbuiltFallback;
+    }
+
+    private void EnsureFrameBufferCapacity(double width, double height, double dpiScale)
+    {
+        var pixelWidth = Math.Max(1, (int)Math.Ceiling(width * dpiScale));
+        var pixelHeight = Math.Max(1, (int)Math.Ceiling(height * dpiScale));
+        var requiredBytes = checked((long)pixelWidth * pixelHeight * 4) + FrameHeaderSizeBytes;
+
+        if (requiredBytes > _currentFrameBufferCapacityBytes)
+        {
+            _frameBufferVersion++;
+            _currentFrameBufferName = $"xd-mmf-{_currentSessionToken}-v{_frameBufferVersion}";
+            _currentFrameBufferCapacityBytes = requiredBytes;
+        }
+    }
+
+    private static VisualNodeInfo HydrateVisualNodeSpans(
+        VisualNodeInfo node,
+        IReadOnlyDictionary<string, TextSpan> designIdToSpan)
+    {
+        var span = designIdToSpan.TryGetValue(node.DesignId, out var mappedSpan)
+            ? mappedSpan
+            : node.XamlSpan;
+
+        IReadOnlyList<VisualNodeInfo> hydratedChildren;
+        if (node.Children.Count == 0)
+        {
+            hydratedChildren = node.Children;
+        }
+        else
+        {
+            var children = new VisualNodeInfo[node.Children.Count];
+            for (var i = 0; i < node.Children.Count; i++)
+            {
+                children[i] = HydrateVisualNodeSpans(node.Children[i], designIdToSpan);
+            }
+
+            hydratedChildren = children;
+        }
+
+        return new VisualNodeInfo(
+            node.DesignId,
+            node.ElementType,
+            node.Name,
+            span,
+            node.Bounds,
+            node.ContainerKind,
+            hydratedChildren);
     }
 
     private HostInitRequest CreateHostInitRequest()
@@ -354,7 +438,10 @@ public sealed class DesignHostSessionManager : IAsyncDisposable
         }
 
         _currentHost = null;
+        _currentSessionToken = string.Empty;
         _currentFrameBufferName = string.Empty;
+        _frameBufferVersion = 0;
+        _currentFrameBufferCapacityBytes = 0;
 
         if (sendShutdown && !host.HasExited)
         {

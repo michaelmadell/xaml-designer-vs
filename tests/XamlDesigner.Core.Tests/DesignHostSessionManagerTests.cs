@@ -197,6 +197,130 @@ public sealed class DesignHostSessionManagerTests
         Assert.Equal(launcher.LastRenderRequest?.FrameBufferName, snapshot.FrameBufferName);
     }
 
+    [Fact]
+    public async Task RequestRenderAsync_RotatesVersionedFrameBufferNameWhenViewportGrows()
+    {
+        var launcher = new FakeHostLauncher();
+        await using var manager = new DesignHostSessionManager(new FakeProvider(), TestProjectContext(), launcher, debounceMs: 0);
+
+        var initial = await manager.RequestRenderAsync("<Page><Grid /></Page>", 800, 600, 1.0, "Light", CancellationToken.None);
+        Assert.True(initial.LatestResult.Success);
+        Assert.False(string.IsNullOrWhiteSpace(initial.FrameBufferName));
+        Assert.DoesNotContain("-v", initial.FrameBufferName!, StringComparison.Ordinal);
+
+        // 4096 * 2500 * 4 + 32 = 40,960,032 bytes (> 35 MiB default capacity)
+        var grownOnce = await manager.RequestRenderAsync("<Page><Grid /></Page>", 4096, 2500, 1.0, "Light", CancellationToken.None);
+        Assert.True(grownOnce.LatestResult.Success);
+        Assert.Equal($"{initial.FrameBufferName}-v1", grownOnce.FrameBufferName);
+        Assert.Equal(grownOnce.FrameBufferName, launcher.LastRenderRequest?.FrameBufferName);
+
+        // 5000 * 3000 * 4 + 32 = 60,000,032 bytes (> previous 40,960,032 capacity)
+        var grownTwice = await manager.RequestRenderAsync("<Page><Grid /></Page>", 5000, 3000, 1.0, "Light", CancellationToken.None);
+        Assert.True(grownTwice.LatestResult.Success);
+        Assert.Equal($"{initial.FrameBufferName}-v2", grownTwice.FrameBufferName);
+        Assert.Equal(grownTwice.FrameBufferName, launcher.LastRenderRequest?.FrameBufferName);
+
+        // Shrinking back within current capacity keeps the active versioned segment.
+        var shrunk = await manager.RequestRenderAsync("<Page><Grid /></Page>", 800, 600, 1.0, "Light", CancellationToken.None);
+        Assert.True(shrunk.LatestResult.Success);
+        Assert.Equal(grownTwice.FrameBufferName, shrunk.FrameBufferName);
+    }
+
+    [Fact]
+    public async Task RequestRenderAsync_HonorsDesignWidthAndDesignHeightOverrides()
+    {
+        var launcher = new FakeHostLauncher();
+        await using var manager = new DesignHostSessionManager(new FakeProvider(), TestProjectContext(), launcher, debounceMs: 0);
+
+        const string xamlWithDesignDims =
+            "<Page xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " +
+            "xmlns:d=\"http://schemas.microsoft.com/expression/blend/2008\" " +
+            "d:DesignWidth=\"1280\" d:DesignHeight=\"720\"><Grid /></Page>";
+
+        var snapshot = await manager.RequestRenderAsync(xamlWithDesignDims, 800, 600, 1.0, "Light", CancellationToken.None);
+
+        Assert.True(snapshot.LatestResult.Success);
+        Assert.NotNull(launcher.LastRenderRequest);
+        Assert.Equal(1280, launcher.LastRenderRequest!.ViewportWidth);
+        Assert.Equal(720, launcher.LastRenderRequest.ViewportHeight);
+
+        const string xamlWithWidthOnly =
+            "<Page xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " +
+            "xmlns:d=\"http://schemas.microsoft.com/expression/blend/2008\" " +
+            "d:DesignWidth=\"1024\"><Grid /></Page>";
+
+        var partial = await manager.RequestRenderAsync(xamlWithWidthOnly, 800, 600, 1.0, "Light", CancellationToken.None);
+
+        Assert.True(partial.LatestResult.Success);
+        Assert.Equal(1024, launcher.LastRenderRequest!.ViewportWidth);
+        Assert.Equal(600, launcher.LastRenderRequest.ViewportHeight);
+    }
+
+    [Fact]
+    public async Task RequestRenderAsync_HydratesVisualNodeInfoXamlSpansRecursively()
+    {
+        var fallbackSpan = new TextSpan(99, 5);
+        var launcher = new FakeHostLauncher
+        {
+            CustomRootNodeFactory = request => new VisualNodeInfo(
+                "0",
+                "Page",
+                null,
+                new TextSpan(0, 0),
+                new DesignRect(0, 0, request.ViewportWidth, request.ViewportHeight),
+                LayoutContainerKind.SingleContent,
+                new[]
+                {
+                    new VisualNodeInfo(
+                        "0.0",
+                        "Grid",
+                        "RootGrid",
+                        new TextSpan(0, 0),
+                        new DesignRect(0, 0, 400, 300),
+                        LayoutContainerKind.Grid,
+                        new[]
+                        {
+                            new VisualNodeInfo(
+                                "0.0.0",
+                                "Button",
+                                "OkBtn",
+                                new TextSpan(0, 0),
+                                new DesignRect(10, 10, 80, 32),
+                                LayoutContainerKind.SingleContent,
+                                Array.Empty<VisualNodeInfo>()),
+                            new VisualNodeInfo(
+                                "unmapped-node",
+                                "Border",
+                                null,
+                                fallbackSpan,
+                                new DesignRect(0, 0, 10, 10),
+                                LayoutContainerKind.SingleContent,
+                                Array.Empty<VisualNodeInfo>())
+                        })
+                })
+        };
+
+        await using var manager = new DesignHostSessionManager(new FakeProvider(), TestProjectContext(), launcher, debounceMs: 0);
+
+        const string xaml = "<Page><Grid x:Name=\"RootGrid\"><Button x:Name=\"OkBtn\" Content=\"Go\" /></Grid></Page>";
+        var snapshot = await manager.RequestRenderAsync(xaml, 800, 600, 1.0, "Light", CancellationToken.None);
+
+        Assert.True(snapshot.LatestResult.Success);
+        var root = snapshot.LatestResult.RootNode;
+        Assert.NotNull(root);
+        Assert.Equal(xaml, xaml.Substring(root!.XamlSpan.Start, root.XamlSpan.Length));
+
+        var grid = Assert.Single(root.Children);
+        Assert.Equal("<Grid x:Name=\"RootGrid\"><Button x:Name=\"OkBtn\" Content=\"Go\" /></Grid>", xaml.Substring(grid.XamlSpan.Start, grid.XamlSpan.Length));
+
+        Assert.Equal(2, grid.Children.Count);
+        var button = grid.Children[0];
+        Assert.Equal("<Button x:Name=\"OkBtn\" Content=\"Go\" />", xaml.Substring(button.XamlSpan.Start, button.XamlSpan.Length));
+
+        var unmapped = grid.Children[1];
+        Assert.Equal(fallbackSpan, unmapped.XamlSpan);
+    }
+
     private static ProjectContext TestProjectContext() =>
         new(
             projectPath: @"C:\temp\App\App.csproj",
@@ -233,6 +357,7 @@ public sealed class DesignHostSessionManagerTests
         public bool NextRenderFails { get; set; }
         public bool CrashOnRender { get; set; }
         public int RenderDelayMs { get; set; }
+        public Func<RenderXamlRequest, VisualNodeInfo>? CustomRootNodeFactory { get; set; }
         public RenderXamlRequest? LastRenderRequest { get; private set; }
         public FakeHostProcess? CurrentHost { get; private set; }
 
@@ -317,14 +442,16 @@ public sealed class DesignHostSessionManagerTests
                 });
             }
 
-            var root = new VisualNodeInfo(
-                "0",
-                "Grid",
-                null,
-                new TextSpan(0, 10),
-                new DesignRect(0, 0, request.ViewportWidth, request.ViewportHeight),
-                LayoutContainerKind.Grid,
-                Array.Empty<VisualNodeInfo>());
+            var root = _owner.CustomRootNodeFactory is not null
+                ? _owner.CustomRootNodeFactory(request)
+                : new VisualNodeInfo(
+                    "0",
+                    "Grid",
+                    null,
+                    new TextSpan(0, 10),
+                    new DesignRect(0, 0, request.ViewportWidth, request.ViewportHeight),
+                    LayoutContainerKind.Grid,
+                    Array.Empty<VisualNodeInfo>());
 
             return new RenderResult(
                 success: true,

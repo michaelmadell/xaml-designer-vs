@@ -20,6 +20,7 @@ namespace XamlDesigner.VsExtension.Editor;
 public sealed class XamlDesignerWindowPane
     : WindowPane,
       IVsTextLinesEvents,
+      IVsTextBufferDataEvents,
       IOleCommandTarget,
       IVsUpdateSolutionEvents
 {
@@ -32,6 +33,8 @@ public sealed class XamlDesignerWindowPane
 
     private IConnectionPoint? _textLinesConnectionPoint;
     private uint _textLinesCookie;
+    private IConnectionPoint? _textBufferDataConnectionPoint;
+    private uint _textBufferDataCookie;
     private IVsSolutionBuildManager? _solutionBuildManager;
     private uint _solutionBuildCookie;
     private bool _disposed;
@@ -55,6 +58,7 @@ public sealed class XamlDesignerWindowPane
             JoinableTaskFactory = _joinableTaskFactory
         };
         _canvasControl.DiagnosticNavigationRequested += OnDiagnosticNavigationRequested;
+        _canvasControl.SizeChanged += OnCanvasSizeChanged;
 
         _rootGrid = BuildSplitLayout(_canvasControl, CreateNativeEditorHost(codeWindow));
         Content = _rootGrid;
@@ -71,7 +75,12 @@ public sealed class XamlDesignerWindowPane
         base.Initialize();
         ThreadHelper.ThrowIfNotOnUIThread();
         AttachSolutionBuildEvents();
-        TriggerRenderFromBuffer();
+
+        var initialText = ReadBufferText();
+        if (!string.IsNullOrWhiteSpace(initialText))
+        {
+            TriggerRenderFromBuffer();
+        }
     }
 
     public void OnChangeLineText(TextLineChange[] pTextLineChange, int fLast)
@@ -88,6 +97,23 @@ public sealed class XamlDesignerWindowPane
     public void OnChangeLineAttributes(int iFirstLine, int iLastLine)
     {
         // Attribute/colorizer changes do not alter XAML document text.
+    }
+
+    public void OnFileChanged(uint grfChange, uint dwFileAttrs)
+    {
+        // Reloads invoke OnLoadCompleted; file metadata changes alone do not require re-rendering.
+    }
+
+    public int OnLoadCompleted(int fReload)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (_disposed)
+        {
+            return VSConstants.S_OK;
+        }
+
+        TriggerRenderFromBuffer();
+        return VSConstants.S_OK;
     }
 
     int IOleCommandTarget.QueryStatus(ref Guid pguidCmdGroup, uint cCmds, OLECMD[] prgCmds, IntPtr pCmdText)
@@ -169,15 +195,29 @@ public sealed class XamlDesignerWindowPane
             if (disposing)
             {
                 _canvasControl.DiagnosticNavigationRequested -= OnDiagnosticNavigationRequested;
-                _joinableTaskFactory.RunAsync(async () =>
+                _canvasControl.SizeChanged -= OnCanvasSizeChanged;
+
+                if (ThreadHelper.CheckAccess())
                 {
-                    await _joinableTaskFactory.SwitchToMainThreadAsync();
                     DetachSolutionBuildEvents();
                     DetachBufferEvents();
                     CloseCodeWindow();
-                }).FileAndForget("XamlDesigner/XamlDesignerWindowPane/Dispose");
+                }
+                else
+                {
+                    _joinableTaskFactory.RunAsync(async () =>
+                    {
+                        await _joinableTaskFactory.SwitchToMainThreadAsync();
+                        DetachSolutionBuildEvents();
+                        DetachBufferEvents();
+                        CloseCodeWindow();
+                    }).FileAndForget("XamlDesigner/XamlDesignerWindowPane/DisposeComSinks");
+                }
 
-                _ = _viewModel.DisposeAsync();
+                _joinableTaskFactory.RunAsync(async () =>
+                {
+                    await _viewModel.DisposeAsync();
+                }).FileAndForget("XamlDesigner/XamlDesignerWindowPane/DisposeViewModel");
             }
         }
 
@@ -236,12 +276,20 @@ public sealed class XamlDesignerWindowPane
             return;
         }
 
-        var eventInterfaceGuid = typeof(IVsTextLinesEvents).GUID;
-        connectionPointContainer.FindConnectionPoint(ref eventInterfaceGuid, out var connectionPoint);
-        if (connectionPoint is not null)
+        var textLinesGuid = typeof(IVsTextLinesEvents).GUID;
+        connectionPointContainer.FindConnectionPoint(ref textLinesGuid, out var textLinesConnectionPoint);
+        if (textLinesConnectionPoint is not null)
         {
-            connectionPoint.Advise(this, out _textLinesCookie);
-            _textLinesConnectionPoint = connectionPoint;
+            textLinesConnectionPoint.Advise(this, out _textLinesCookie);
+            _textLinesConnectionPoint = textLinesConnectionPoint;
+        }
+
+        var bufferDataGuid = typeof(IVsTextBufferDataEvents).GUID;
+        connectionPointContainer.FindConnectionPoint(ref bufferDataGuid, out var bufferDataConnectionPoint);
+        if (bufferDataConnectionPoint is not null)
+        {
+            bufferDataConnectionPoint.Advise(this, out _textBufferDataCookie);
+            _textBufferDataConnectionPoint = bufferDataConnectionPoint;
         }
     }
 
@@ -253,6 +301,28 @@ public sealed class XamlDesignerWindowPane
             _textLinesConnectionPoint.Unadvise(_textLinesCookie);
             _textLinesCookie = 0;
             _textLinesConnectionPoint = null;
+        }
+
+        if (_textBufferDataConnectionPoint is not null && _textBufferDataCookie != 0)
+        {
+            _textBufferDataConnectionPoint.Unadvise(_textBufferDataCookie);
+            _textBufferDataCookie = 0;
+            _textBufferDataConnectionPoint = null;
+        }
+    }
+
+    private void OnCanvasSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_disposed || e.NewSize.Width <= 1 || e.NewSize.Height <= 1)
+        {
+            return;
+        }
+
+        ThreadHelper.ThrowIfNotOnUIThread();
+        var text = ReadBufferText();
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            TriggerRenderFromBuffer();
         }
     }
 
@@ -273,7 +343,10 @@ public sealed class XamlDesignerWindowPane
             dpiScale = 1.0;
         }
 
-        _ = _viewModel.UpdateXamlAsync(xaml, width, height, dpiScale, "Light");
+        _joinableTaskFactory.RunAsync(async () =>
+        {
+            await _viewModel.UpdateXamlAsync(xaml, width, height, dpiScale, "Light");
+        }).FileAndForget("XamlDesigner/XamlDesignerWindowPane/TriggerRenderFromBuffer");
     }
 
     private string? ReadBufferText()
