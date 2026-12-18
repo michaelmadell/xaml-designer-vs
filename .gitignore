@@ -1,0 +1,27 @@
+# SDD scratch artifacts
+.superpowers/
+
+# Build outputs
+bin/
+obj/
+out/
+
+# Visual Studio / IDE
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.idea/
+
+# Test results
+TestResults/
+coverage/
+*.trx
+*.coverage
+
+# Packages
+packages/
+*.nupkg
+*.snupkg
+*.vsix
